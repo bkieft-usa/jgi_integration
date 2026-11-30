@@ -45,6 +45,10 @@ RUN python -m ipykernel install --user \
     --name=jgi-integration \
     --display-name="JGI Integration"
 
+# JupyterLab terminals run ~/.bashrc, whose conda hook puts conda's base Python first on the PATH; activate
+# the workflow environment after it so `python` in a terminal has the workflow packages.
+RUN echo 'source "${VIRTUAL_ENV}/bin/activate"' >> ${HOME}/.bashrc
+
 ######## Workflow code (the build context is the repository; see .dockerignore)
 COPY --chown=jovyan:users . ${REPO}
 RUN cp ${REPO}/notebooks/workflow.ipynb ${WORK}/ && \
@@ -53,6 +57,10 @@ RUN cp ${REPO}/notebooks/workflow.ipynb ${WORK}/ && \
 # Commit the image was built from; recorded in each run's run_manifest.json (the image has no .git).
 ARG GIT_SHA=""
 ENV JGI_GIT_SHA=${GIT_SHA}
+
+# Project config folder mounted by docker-compose (input_data/config); jgi-integrate's directory options
+# default to it and to results_path / project_name in its project.yml.
+ENV JGI_CONFIG_DIR=${WORK}/input_data/config
 
 ######## Ports: 8888 = JupyterLab, 8050 = integration explorer
 EXPOSE 8888 8050

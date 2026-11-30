@@ -39,6 +39,10 @@ RUN uv sync --locked --python 3.11 && \
 ENV VIRTUAL_ENV=${WORK}/.venv
 ENV PATH="${VIRTUAL_ENV}/bin:${WORK}/jgi_integration/bin:${PATH}"
 
+# Project config folder mounted by docker-compose (input_data/config); jgi-integrate's directory options
+# default to it and to results_path / project_name in its project.yml.
+ENV JGI_CONFIG_DIR=${WORK}/input_data/config
+
 ######## Ports: 8888 = JupyterLab, 8050 = integration explorer
 EXPOSE 8888 8050
 
@@ -47,6 +51,10 @@ EXPOSE 8888 8050
 RUN python -m ipykernel install --user \
     --name=jgi-integration \
     --display-name="JGI Integration"
+
+# JupyterLab terminals run ~/.bashrc, whose conda hook puts conda's base Python first on the PATH; activate
+# the workflow environment after it so `python` in a terminal has the workflow packages.
+RUN echo 'source "${VIRTUAL_ENV}/bin/activate"' >> ${HOME}/.bashrc
 
 ######## Ensure proper permissions after setting up container
 USER root
