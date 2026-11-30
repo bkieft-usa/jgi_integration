@@ -59,13 +59,13 @@ For a new analysis, you can update the configuration files in the JupyterLab int
 **Re-run Existing Analysis (exact reproduction):**
 ```bash
 # See which runs exist (and whether their saved configs are consistent)
-python -m tools.cli list --results-dir /home/jovyan/work/output_data
+jgi-integrate list
 
 # Re-run / resume a saved configuration by its hashes
-python -m tools.cli run --config-dir /home/jovyan/work/output_data/<project_name>/configs -d a1b2c3d4 -a e5f6g7h8
+jgi-integrate run -d a1b2c3d4 -a e5f6g7h8
 
 # Recompute everything for that configuration
-python -m tools.cli run --config-dir /home/jovyan/work/output_data/<project_name>/configs -d a1b2c3d4 -a e5f6g7h8 --overwrite
+jgi-integrate run -d a1b2c3d4 -a e5f6g7h8 --overwrite
 ```
 In the notebook, the same is `objs.Project(config_dir="/home/jovyan/work/output_data/<project_name>/configs", data_processing_hash="a1b2c3d4", analysis_hash="e5f6g7h8")`. See `cli.md` for running on a laptop or HPC, and `explorer.md` for the interactive explorer.
 

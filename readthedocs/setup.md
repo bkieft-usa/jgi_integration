@@ -186,10 +186,10 @@ Everything below happens inside JupyterLab. Choose **one** of the two ways; both
 **Option B: the terminal.** Open a terminal in JupyterLab (**File → New → Terminal**) and run:
 
 ```bash
-jgi-integrate run --config-dir /home/jovyan/work/input_data/config
+jgi-integrate run
 ```
 
-This runs every stage without showing figures (they are saved to `output_data`). You can run it from any folder. When it finishes, it prints the command to explore the run. See [cli.md](cli.md) for partial runs, resuming a run, and running on an HPC cluster or under slurm.
+This runs every stage without showing figures (they are saved to `output_data`), using the settings in `input_data/config`. You can run it from any folder. When it finishes, it prints the command to explore the run. See [cli.md](cli.md) for partial runs, resuming a run, and running on an HPC cluster or under slurm.
 
 Either way, the last stage precomputes everything the explorer needs into the run's `explorer/` folder.
 
@@ -209,9 +209,9 @@ It runs in the background, so you can keep using the notebook, and it keeps runn
 **From a terminal.** Paste the command printed at the end of `jgi-integrate run`. It has this form:
 
 ```bash
-jgi-integrate explore --project-dir /home/jovyan/work/output_data/<project_name> -d <data hash> -a <analysis hash>
+jgi-integrate explore -d <data hash> -a <analysis hash>
 ```
 
-The terminal stays busy while the explorer runs; press **Ctrl+C** to stop it. To find the hashes of earlier runs, run `jgi-integrate list --results-dir /home/jovyan/work/output_data`.
+The terminal stays busy while the explorer runs; press **Ctrl+C** to stop it. To find the hashes of earlier runs, run `jgi-integrate list`.
 
 Only one explorer can use port 8050 at a time. To switch runs, stop the current one first (re-running `start_explorer` in the notebook does this for you). See [explorer.md](explorer.md) for what each page shows.
