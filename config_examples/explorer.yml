@@ -1,4 +1,4 @@
-# Optional settings for the explorer bundle (python -m tools.cli build-explorer / explore / run).
+# Optional settings for the explorer bundle (jgi-integrate build-explorer / explore / run).
 # NOT part of the run hash: changing these never creates a new Analysis--<hash> folder.
 explorer:
   n_permutations: 1000        # label permutations for the agreement test
