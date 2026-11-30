@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import dash_bootstrap_components as dbc
-from dash import Input, Output, html
+import pandas as pd
+from dash import Input, Output, html, no_update
 
 from explorer import components as ui
 from explorer import figures as fg
@@ -50,12 +51,17 @@ def layout(b, params):
         ui.card("Do data-driven groups recover knowledge-driven terms?", [
             html.Div("For each annotation type: of all pairs of features that share a term, what share fall in the "
                      "same data-driven group? The dot is the observed share (averaged over terms); the gray bar is the "
-                     "share expected if group labels were random (1,000 shuffles keeping group sizes). A dot to the "
-                     "right of the bar (blue: permutation p < 0.05) means the groups recover that kind of biology "
-                     "better than chance. The table below lists the same numbers.",
+                     f"share expected if group labels were random ({b.manifest.get('config', {}).get('n_permutations', 1000):,} "
+                     "shuffles keeping group sizes). A dot to the right of the bar (blue: permutation p < 0.05) means "
+                     "the groups recover that kind of biology better than chance. The table below lists the same "
+                     "numbers. Click a dot to see where that annotation type's features fall.",
                      className="small text-secondary mb-2"),
-            ui.graph("ov-agree", 520),
-            html.Div(id="ov-agree-table", className="mt-3"),
+            dbc.Row([
+                dbc.Col([ui.graph("ov-agree", 520), html.Div(id="ov-agree-table", className="mt-3")], lg=7),
+                dbc.Col(html.Div(id="ov-type-panel", children=ui.note(
+                    "Click an annotation type in the plot to see how its features divide among the data-driven "
+                    "groups.")), lg=5),
+            ]),
         ]),
     ])
 
@@ -92,3 +98,50 @@ def register(app, b):
                                              ("n_groups", "groups", "int")],
                        height=360, export_name="agreement")
         return fg.agreement_dots(t, b.ann_label, theme, 520), grid
+
+    @app.callback(Output("ov-type-panel", "children"), Input("ov-agree", "clickData"), Input("filters", "data"),
+                  Input("theme", "data"), prevent_initial_call=True)
+    def type_panel(click, filters, theme):
+        if not click:
+            return no_update
+        label = click["points"][0].get("y")
+        at = next((k for k, v in b.ann_label.items() if v == label), None)
+        if at is None:
+            return no_update
+        include_noise = (filters or {}).get("include_noise")
+        feats = b.ann.loc[b.ann["ann_type"] == at, "feature_id"].unique()
+        f = b.features.reindex(feats).dropna(subset=["group"])
+        if not include_noise:
+            f = f[~f["is_noise"].fillna(False).astype(bool)]
+        counts = f["group"].value_counts().rename("k").rename_axis("group").reset_index()
+        counts["size"] = counts["group"].map(b.groups["size"])
+        counts["share_of_group"] = counts["k"] / counts["size"]
+        terms = b.terms[b.terms["ann_type"] == at].reset_index().sort_values("n_grouped", ascending=False)
+        row = b.agree.set_index("ann_type").loc[at] if at in set(b.agree["ann_type"]) else None
+        stats = ui.stat_row([
+            ui.stat("Annotated features", f"{len(feats):,}", f"{len(f):,} in data-driven groups"),
+            ui.stat("Groups containing them", f"{len(counts):,}"),
+            ui.stat("Terms", f"{len(terms):,}"),
+            ui.stat("Observed / random", f"{row['ratio']:.1f}×" if row is not None and pd.notna(row["ratio"]) else "–",
+                    f"permutation p {ui.fmt_p(row['p'])}" if row is not None else None),
+        ])
+        return ui.card(f"{label}: where its features fall", [
+            stats,
+            ui.graph("ov-type-groups", max(220, 18 * min(len(counts), 25) + 70),
+                     figure=fg.type_group_bars(counts.head(25), theme)),
+            html.Div("Bars: grouped features annotated with this type in each data-driven group (largest 25). "
+                     "Click a bar to open the group.", className="small text-secondary mb-2"),
+            ui.grid("ov-type-terms", terms, [("entity_id", None, None, 120), ("term_name", "name"),
+                                             ("n_grouped", "grouped features", "int", 120),
+                                             ("top_group", "most common group", None, 150),
+                                             ("concentration", "share in that group", "num", 130),
+                                             ("n_groups", "groups spanned", "int", 110)],
+                    height=320, export_name=f"{at}_terms"),
+        ])
+
+    @app.callback(Output("url", "href", allow_duplicate=True), Input("ov-type-groups", "clickData"),
+                  prevent_initial_call=True)
+    def open_group(click):
+        if not click:
+            return no_update
+        return ui.href("/groups", group=click["points"][0]["y"])

@@ -10,15 +10,17 @@ from explorer import figures as fg
 from explorer import theme as th
 
 ENTITIES = [{"label": "Features", "value": "feature"}, {"label": "Data-driven groups", "value": "group"},
-            {"label": "Knowledge-driven terms", "value": "term"}]
+            {"label": "Knowledge-driven groups", "value": "term"}]
 ALL_LEVELS = "__all__"
 HELP = {
-    "feature": "Each feature is tested on its log-scale abundance with a moderated linear model (limma-style). "
-               "Pairwise effect = log2 fold change (first level minus second).",
+    "feature": "Each feature is tested on its log-transformed abundance with a moderated linear model (limma-style). "
+               "Pairwise effect = difference in mean log abundance, first level minus second (log2 fold change for "
+               "metabolites; approximately log2 for transcripts on the variance-stabilised scale).",
     "group": "Each data-driven group is summarized by its eigengene (the first principal component of its members' "
              "z-scores) and tested with the same model. Effect is in eigengene units (standard deviations).",
-    "term": "Each knowledge-driven term with at least 3 features is summarized by its eigengene, exactly like a "
-            "group, and tested with the same model. Use this to find pathways that change along an experimental axis.",
+    "term": "Each knowledge-driven group (an annotation term such as a pathway, KO or compound class) with at least "
+            "3 features is summarized by its eigengene, exactly like a data-driven group, and tested with the same "
+            "model. Use this to find pathways that change along an experimental axis.",
 }
 
 
@@ -43,7 +45,7 @@ def layout(b, params):
                                                                style={"minWidth": "220px"})), id="as-anntype-wrap"),
             html.Div(ui.labeled("Data type", ui.dropdown("as-dtype", [{"label": "All", "value": "all"}] +
                                                          [{"label": th.DTYPE_LABEL.get(d, d), "value": d} for d in b.dtypes],
-                                                         "all")), id="as-dtype-wrap"),
+                                                         params.get("dtype", "all"))), id="as-dtype-wrap"),
         ], className="controls"),
         html.Div(id="as-help", className="small text-secondary mb-2"),
         html.Div(id="as-note"),
@@ -52,7 +54,7 @@ def layout(b, params):
     ])
 
 
-def _short(text: str, n: int = 48) -> str:
+def _short(text: str, n: int = 70) -> str:
     return text if len(text) <= n else text[: n - 1] + "…"
 
 
@@ -86,13 +88,26 @@ def register(app, b):
 
     @app.callback(Output("as-b", "options"), Output("as-b", "value"), Output("as-b-wrap", "style"),
                   Input("as-a", "value"), Input("as-entity", "value"), Input("as-variable", "value"),
-                  State("as-b", "value"))
-    def second_level(a, entity, variable, current):
+                  State("as-b", "value"), State("url", "search"))
+    def second_level(a, entity, variable, current, search):
         if not a or a == ALL_LEVELS or not variable:
             return [], None, {"display": "none"}
         others = [lv for lv in b.comparison_levels(entity, variable) if lv != a]
-        return ([{"label": str(lv), "value": lv} for lv in others],
-                current if current in others else (others[0] if others else None), {})
+        wanted = parse_qs((search or "").lstrip("?")).get("b", [None])[0]
+        value = next((v for v in (current, wanted) if v in others), others[0] if others else None)
+        return [{"label": str(lv), "value": lv} for lv in others], value, {}
+
+    @app.callback(Output("url", "search", allow_duplicate=True),
+                  Input("as-entity", "value"), Input("as-variable", "value"), Input("as-a", "value"),
+                  Input("as-b", "value"), Input("as-anntype", "value"), Input("as-dtype", "value"),
+                  State("url", "pathname"), prevent_initial_call=True)
+    def keep_in_url(entity, variable, a, bb, ann_type, dtype, pathname):
+        """The selections live in the URL, so the tab reopens as it was left (and links can be shared)."""
+        if pathname != "/associations":
+            return no_update
+        q = ui.href("", entity=entity, variable=variable, a=a, b=bb if a and a != ALL_LEVELS else None,
+                    ann_type=ann_type if entity == "term" else None, dtype=dtype if dtype not in (None, "all") else None)
+        return q  # "" when every control is at its default, so a stale query is cleared
 
     @app.callback(Output("as-plot", "figure"), Output("as-table", "children"), Output("as-note", "children"),
                   Input("as-entity", "value"), Input("as-variable", "value"), Input("as-a", "value"),
@@ -127,31 +142,37 @@ def register(app, b):
         if df.empty:
             return th.empty_figure(theme, "No tests for this selection (too little replication?)"), html.Div(), notes
         if entity == "feature":
-            df["name"] = df["entity_id"].map(lambda f: _short(b.feature_label(f)))
+            df["full_name"] = df["entity_id"].map(b.feature_label)
+            df["name"] = df["full_name"].map(_short)
             df["group"] = df["entity_id"].map(b.features["group"])
             df["display_name"] = df["entity_id"].map(b.features["display_name"])
             id_col, extra = "feature_id", [("display_name", "name"), ("group", "group", None, 120)]
         elif entity == "group":
-            df["name"] = (df["entity_id"] + "  " + df["entity_id"].map(b.groups["top_term"]).fillna("")).map(_short)
+            df["full_name"] = df["entity_id"] + "  " + df["entity_id"].map(b.groups["top_term"]).fillna("")
+            df["name"] = df["full_name"].map(_short)
             df["size"] = df["entity_id"].map(b.groups["size"])
+            df["n_features"] = df["size"]
             df["top_term"] = df["entity_id"].map(b.groups["top_term"])
             id_col, extra = "group", [("size", "features", "int", 90), ("top_term", "top enriched term")]
         else:
-            df["name"] = df["entity_id"].map(lambda e: b.term_label(e, 48))
+            df["full_name"] = df["entity_id"].map(lambda e: b.term_label(e, 10_000))
+            df["name"] = df["full_name"].map(_short)
             df["term_name"] = df["entity_id"].map(b.terms["term_name"])
             df["n_features"] = df["entity_id"].map(b.terms["n_features"])
             id_col, extra = "entity_id", [("term_name", "name"), ("n_features", "features", "int", 90)]
         df[id_col] = df["entity_id"]
         if contrast == "omnibus":
             top = df.sort_values("p").head(40)
-            fig = fg.ranked_bars(top, theme, fdr, "statistic", "name", "moderated F")
+            fig = fg.ranked_bars(top, theme, fdr, "statistic", "name", "moderated F",
+                                 count_col="n_features" if entity != "feature" else None)
             effect_cols = [("statistic", "F", "num", 90)]
         else:
-            unit = {"feature": "log2 fold change", "group": "Δ eigengene (SD)", "term": "Δ term eigengene (SD)"}[entity]
+            unit = {"feature": "Δ mean log abundance (≈ log2 FC)", "group": "Δ eigengene (SD)", "term": "Δ term eigengene (SD)"}[entity]
             if contrast == "slope":
-                unit = {"feature": "slope (log2 per unit)", "group": "slope (SD per unit)",
+                unit = {"feature": "slope (log abundance per unit)", "group": "slope (SD per unit)",
                         "term": "slope (SD per unit)"}[entity]
-            fig = fg.volcano(df, theme, fdr, f"{unit}: {label}" if contrast != "slope" else unit)
+            fig = fg.volcano(df, theme, fdr, f"{unit}: {label}" if contrast != "slope" else unit,
+                             count_col="n_features" if entity != "feature" else None)
             effect_cols = [("effect", "effect", "num", 90), ("statistic", "moderated t", "num", 110)]
         sig = df[df["padj"] < fdr].sort_values("p")
         shown = sig if len(sig) else df.sort_values("p").head(200)

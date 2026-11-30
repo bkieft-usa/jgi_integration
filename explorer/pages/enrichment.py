@@ -1,4 +1,4 @@
-"""Enrichment matrix: knowledge-driven terms x data-driven groups."""
+"""Knowledge-to-Data Comparison: knowledge-driven terms x data-driven groups (enrichment matrix)."""
 from __future__ import annotations
 
 import numpy as np
@@ -15,7 +15,7 @@ def layout(b, params):
     sig_counts = b.enrich[b.enrich["padj"] < b.fdr]["ann_type"].value_counts()
     default = params.get("ann_type") or (sig_counts.index[0] if len(sig_counts) else (at_opts[0]["value"] if at_opts else None))
     return html.Div([
-        ui.page_header("Enrichment matrix",
+        ui.page_header("Knowledge-to-Data Comparison",
                        "Which knowledge-driven terms are over-represented in which data-driven groups "
                        "(one-sided hypergeometric test, background = grouped features annotated with that type, "
                        "BH-corrected per annotation type). Click a cell to list the overlapping features."),

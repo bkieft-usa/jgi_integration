@@ -38,15 +38,18 @@ def layout(b, params):
 
 
 def register(app, b):
-    @app.callback(Output("tm-pick", "options"), Input("tm-pick", "search_value"), State("tm-pick", "value"))
-    def options(query, current):
-        opts = b.search(query or "", kinds=["term"], limit=80)
-        if current and not any(o["value"] == f"term:{current}" for o in opts):
-            opts = [{"label": b.term_label(current, 120), "value": current}] + \
-                [{"label": o["label"], "value": o["value"].split(":", 1)[1]} for o in opts]
-        else:
-            opts = [{"label": o["label"], "value": o["value"].split(":", 1)[1]} for o in opts]
-        return opts
+    @app.callback(Output("tm-pick", "options"), Output("tm-pick", "placeholder"), Input("tm-pick", "search_value"),
+                  Input("tm-browse", "value"), State("tm-pick", "value"))
+    def options(query, browse, current):
+        placeholder = f"Scroll or type to search {b.ann_label.get(browse, browse)} terms…" if browse \
+            else "Scroll or type to search terms…"
+        if query:
+            opts = [{"label": o["label"], "value": o["value"].split(":", 1)[1]}
+                    for o in b.search(query, kinds=["term"], limit=300, ann_type=browse)]
+        else:  # a browsed type lists all its terms; otherwise the most common terms of every type
+            opts = b.default_options(["term"], ann_type=browse, limit=10_000 if browse else b.DEFAULT_LIMIT,
+                                     strip_kind=True)
+        return b.with_current(opts, current), placeholder
 
     @app.callback(Output("url", "href", allow_duplicate=True), Input("tm-pick", "value"), State("url", "search"),
                   prevent_initial_call=True)

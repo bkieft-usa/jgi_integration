@@ -25,10 +25,35 @@ def href(route: str, **params) -> str:
 
 
 def page_header(title: str, help_text: str, extra=None) -> html.Div:
+    """Page title and help, with a "Reset tab" button that restores this tab's default view
+    (the tab otherwise remembers its last selections for the browser session)."""
+    reset = dbc.Button("Reset tab", id="reset-tab", size="sm", color="secondary", outline=True, className="ms-auto",
+                       title="Forget this tab's selections and show its default view")
     return html.Div([
-        html.Div([html.H4(title, className="mb-1"), extra], className="d-flex align-items-baseline gap-3"),
+        html.Div([html.H4(title, className="mb-1"), extra, reset], className="d-flex align-items-baseline gap-3"),
         html.P(help_text, className="text-secondary small mb-3", style={"maxWidth": "980px"}),
     ])
+
+
+# Controls remember their values for the browser session (Dash persistence); "Reset tab" clears them.
+PERSIST = {"persistence": True, "persistence_type": "session"}
+NOT_PERSISTED = {"global-search", "reset-tab"}
+
+
+def persist_tree(component) -> None:
+    """Turn on session persistence for every control in a page layout that supports it."""
+    if isinstance(component, (list, tuple)):
+        for c in component:
+            persist_tree(c)
+        return
+    if not hasattr(component, "_prop_names"):
+        return
+    cid = getattr(component, "id", None)
+    if isinstance(cid, str) and cid not in NOT_PERSISTED and "persistence" in component._prop_names \
+            and getattr(component, "persistence", None) in (None, False):
+        component.persistence = True
+        component.persistence_type = "session"
+    persist_tree(getattr(component, "children", None))
 
 
 def card(title: str, body, subtitle: Optional[str] = None, className: str = "") -> dbc.Card:
@@ -112,8 +137,14 @@ def grid(grid_id: str, df: pd.DataFrame, columns: List, height: int = 420, expor
     ])
 
 
+DROPDOWN_HEIGHT = 240  # search box + five 37-px options; scroll for the rest
+
+
 def dropdown(id_, options, value=None, placeholder=None, clearable=False, multi=False, style=None, **kw):
     opts = [o if isinstance(o, dict) else {"label": str(o), "value": o} for o in options]
+    kw.setdefault("maxHeight", DROPDOWN_HEIGHT)
+    kw.setdefault("persistence", True)      # a string token scopes the memory (a new token = fresh default)
+    kw.setdefault("persistence_type", "session")
     return dcc.Dropdown(id=id_, options=opts, value=value, placeholder=placeholder, clearable=clearable, multi=multi,
                         style=style or {"minWidth": "200px"}, **kw)
 

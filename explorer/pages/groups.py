@@ -29,7 +29,8 @@ def _network_caption(b) -> str:
                 "these edges are what defined the groups. Each point is a feature; nearby features are connected.")
     return (f"Derived network for display ({n.get('n_nodes', 0):,} features, {n.get('n_edges', 0):,} edges): the "
             f"{b.manifest.get('grouping_method')} method does not produce edges, so each feature is linked to its "
-            f"{n.get('k', 5)} most correlated grouped features. Groups were formed by the clustering itself (see "
+            f"{n.get('k', 5)} most correlated grouped features. Each group is drawn as its own cluster; related "
+            "groups (more edges between them) sit closer together. Groups were formed by the clustering itself (see "
             "'Clustering tree'), not by these edges.")
 
 
@@ -50,12 +51,21 @@ def layout(b, params):
                        "annotations, and members (including unannotated ones)."),
         html.Div([
             ui.labeled("View", ui.dropdown("gr-view", views, "network", style={"minWidth": "280px"})),
-            ui.labeled("Color", ui.dropdown("gr-color", [
-                {"label": f"Group (largest {N_COLORED_GROUPS} in color)", "value": "group"},
-                {"label": "Data type", "value": "dtype"},
-                {"label": "Annotated vs not", "value": "annotation"}], "group", style={"minWidth": "220px"})),
+            # arriving with a group (from another tab or link): color just that group, ready to add others
+            ui.labeled("Color", ui.dropdown("gr-color", _color_options(b),
+                                            "chosen" if group in b.groups.index else "group",
+                                            style={"minWidth": "240px"}, persistence=f"group:{group}")),
+            html.Div(ui.labeled("Groups to color", ui.dropdown(
+                "gr-color-groups", [{"label": f"{g} ({int(n):,})", "value": g} for g, n in
+                                    b.groups.loc[~b.groups["is_noise"], "size"].items()],
+                [group] if group in b.groups.index else [], multi=True, clearable=True, searchable=True,
+                placeholder="pick one or more groups…", style={"minWidth": "300px"},
+                persistence=f"group:{group}")),
+                id="gr-color-groups-wrap", style={} if group in b.groups.index else {"display": "none"}),
+            dbc.Switch(id="gr-edges", label="Show edges", className="mb-1 small",
+                       value=b.network_kind == "real" or len(b.feature_edges) <= 5000),
             ui.labeled("Highlight terms or features (several allowed)",
-                       ui.dropdown("gr-highlight", [{"label": v.split(":", 1)[1], "value": v} for v in hl_values],
+                       ui.dropdown("gr-highlight", b.with_current(b.default_options(["term", "feature"]), hl_values),
                                    hl_values, multi=True, clearable=True, searchable=True,
                                    placeholder="type a pathway, KO, EC, compound class, feature ID…",
                                    style={"minWidth": "480px"})),
@@ -87,19 +97,40 @@ def _highlight_sets(b, values):
     return out
 
 
-def _colored_groups(b):
-    g = b.groups[~b.groups["is_noise"]]
-    return g.nlargest(N_COLORED_GROUPS, "size").index.tolist()
+MAX_DISTINCT = 64  # 8 hues x 8 marker symbols
+
+
+def _color_options(b):
+    n = int((~b.groups["is_noise"]).sum())
+    opts = [{"label": f"Group (largest {N_COLORED_GROUPS} in color)", "value": "group"}]
+    if n <= MAX_DISTINCT:
+        opts.append({"label": f"Every group ({n} colors × symbols)", "value": "every"})
+    opts += [{"label": "Chosen groups…", "value": "chosen"},
+             {"label": "Data type", "value": "dtype"},
+             {"label": "Annotated vs not", "value": "annotation"}]
+    return opts
+
+
+def _colored_groups(b, mode="group", chosen=None):
+    g = b.groups[~b.groups["is_noise"]].sort_values("size", ascending=False)
+    if mode == "every":
+        return g.index[:MAX_DISTINCT].tolist()
+    if mode == "chosen":
+        return [x for x in (chosen or []) if x in g.index][:MAX_DISTINCT]
+    return g.index[:N_COLORED_GROUPS].tolist()
 
 
 def register(app, b):
     @app.callback(Output("gr-highlight", "options"), Input("gr-highlight", "search_value"),
                   State("gr-highlight", "value"), State("gr-highlight", "options"))
     def hl_options(query, current, existing):
-        keep = [o for o in (existing or []) if o["value"] in (current or [])]
-        opts = b.search(query or "", kinds=["term", "feature"]) if query else []
-        seen = {o["value"] for o in keep}
-        return keep + [o for o in opts if o["value"] not in seen]
+        opts = b.search(query, kinds=["term", "feature"], limit=300) if query else \
+            b.default_options(["term", "feature"])
+        return b.with_current(opts, current)
+
+    @app.callback(Output("gr-color-groups-wrap", "style"), Input("gr-color", "value"))
+    def show_group_picker(color):
+        return {} if color == "chosen" else {"display": "none"}
 
     @app.callback(Output("gr-net-wrap", "style"), Output("gr-native-wrap", "style"), Output("gr-map-note", "children"),
                   Input("gr-view", "value"))
@@ -113,16 +144,19 @@ def register(app, b):
 
     @app.callback(Output("gr-net", "figure"), Output("gr-highlight-summary", "children"),
                   Input("url", "search"), Input("gr-highlight", "value"), Input("gr-color", "value"),
-                  Input("filters", "data"), Input("theme", "data"))
-    def network(search, hl, color, filters, theme):
+                  Input("gr-color-groups", "value"), Input("gr-edges", "value"), Input("filters", "data"),
+                  Input("theme", "data"))
+    def network(search, hl, color, chosen, show_edges, filters, theme):
         f = b.features.loc[b.network_nodes]
         if not (filters or {}).get("include_noise"):
             f = f[~f["is_noise"].fillna(False).astype(bool)]
         min_size = (filters or {}).get("min_group_size", 1)
         f = f[f["group"].map(b.groups["size"]).fillna(0) >= min_size]
         sets = _highlight_sets(b, hl)
-        fig = fg.network_figure(f, b.feature_edges, theme, color or "group", _colored_groups(b), _selected(search),
-                                sets)
+        color = color or "group"
+        fig = fg.network_figure(f, b.feature_edges if show_edges else b.feature_edges.iloc[:0], theme,
+                                color if color in ("dtype", "annotation") else "group",
+                                _colored_groups(b, color, chosen), _selected(search), sets)
         fig.update_layout(uirevision="network")
         summary = None
         if sets:
@@ -157,7 +191,9 @@ def register(app, b):
         g = click["points"][0]["customdata"][1]
         if not g or g == "–" or g == _selected(search):
             return no_update
-        return ui.href("/groups", group=g, highlight="|".join(hl or []))
+        # highlights are not written to the URL: the dropdown remembers them, and a stale highlight in the
+        # URL would come back on reload / Back after being removed
+        return ui.href("/groups", group=g)
 
     @app.callback(Output("url", "href", allow_duplicate=True), Input("gr-native", "clickData"),
                   prevent_initial_call=True)

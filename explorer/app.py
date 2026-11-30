@@ -1,6 +1,7 @@
 """Dash application factory for the integration explorer."""
 from __future__ import annotations
 
+import json
 import os
 from urllib.parse import parse_qs
 
@@ -16,12 +17,15 @@ PAGES = {
     "/associations": ("Feature-Metadata Associations", associations),
     "/groups": ("Data-Driven Groupings", groups),
     "/terms": ("Knowledge-Driven Groupings", terms),
-    "/enrichment": ("Enrichment Matrix", enrichment),
+    "/enrichment": ("Knowledge-to-Data Comparison", enrichment),
     "/discovery": ("Unannotated Feature Discovery", discovery),
     "/methods": ("Methods", methods),
-    "/feature": ("Feature", feature),
+    "/feature": ("Features", feature),
 }
-NAV_ORDER = ["/", "/associations", "/groups", "/terms", "/enrichment", "/discovery", "/methods"]
+# Component IDs on each tab start with its prefix (used to clear one tab's remembered values).
+PAGE_ID_PREFIX = {"/": "ov-", "/associations": "as-", "/feature": "ft-", "/groups": "gr-", "/terms": "tm-",
+                  "/enrichment": "en-", "/discovery": "dc-", "/methods": "me-"}
+NAV_ORDER = ["/", "/associations", "/feature", "/groups", "/terms", "/enrichment", "/discovery", "/methods"]
 
 
 def _navbar(b: Bundle) -> html.Div:
@@ -32,7 +36,7 @@ def _navbar(b: Bundle) -> html.Div:
                       html.Span(b.title, className="run-id text-secondary")], className="d-flex flex-column"),
             dcc.Dropdown(id="global-search", placeholder="Search features, groups, pathways, KO, EC, COG …",
                          options=[], searchable=True, clearable=True, className="global-search",
-                         optionHeight=44, maxHeight=420),
+                         maxHeight=240),
             dbc.Switch(id="theme-switch", label="Dark", value=False, className="mb-0 ms-2 theme-switch"),
         ], className="topbar-row"),
         dbc.Nav(links, pills=True, className="mainnav"),
@@ -80,16 +84,61 @@ def create_app(bundle_dir: str) -> Dash:
         dcc.Location(id="url", refresh="callback-nav"),
         dcc.Store(id="theme", storage_type="local", data="light"),
         dcc.Store(id="filters", storage_type="session"),
+        dcc.Store(id="last-search", storage_type="session", data={}),  # each tab's last URL query
+        html.Div(id="reset-dummy", style={"display": "none"}),
         html.Div(id="theme-dummy", style={"display": "none"}),
         _navbar(b),
         html.Div([_sidebar(b), html.Main(id="page", className="page")], className="shell"),
     ])
 
-    @app.callback(Output("page", "children"), Input("url", "pathname"), State("url", "search"))
-    def route(pathname, search):
+    @app.callback(Output("page", "children"), Output("url", "search"), Input("url", "pathname"),
+                  State("url", "search"), State("last-search", "data"))
+    def route(pathname, search, memory):
+        """Render a tab. Opening a tab without a query (e.g. from the top navigation) restores the
+        query it had last time (selected group, term, feature), so the tab looks as it was left."""
+        restored = no_update
+        if not search and (memory or {}).get(pathname):
+            search = restored = memory[pathname]
         params = {k: v[0] for k, v in parse_qs((search or "").lstrip("?")).items()}
         _, module = PAGES.get(pathname or "/", PAGES["/"])
-        return module.layout(b, params)
+        page = module.layout(b, params)
+        ui.persist_tree(page)  # controls remember their values for the session
+        return page, restored
+
+    @app.callback(Output("last-search", "data"), Input("url", "search"), State("url", "pathname"),
+                  State("last-search", "data"))
+    def remember(search, pathname, memory):
+        if pathname not in PAGES:
+            return no_update
+        memory = dict(memory or {})
+        if memory.get(pathname) == (search or ""):
+            return no_update
+        memory[pathname] = search or ""
+        return memory
+
+    # "Reset tab": forget this tab's remembered control values and URL, then reload it at its defaults.
+    app.clientside_callback(
+        """
+        function(n, pathname) {
+            if (!n) { return window.dash_clientside.no_update; }
+            const prefixes = %s;
+            const prefix = prefixes[pathname];
+            if (prefix) {
+                Object.keys(window.sessionStorage)
+                    .filter(k => k.startsWith('_dash_persistence.' + prefix))
+                    .forEach(k => window.sessionStorage.removeItem(k));
+            }
+            try {
+                const memory = JSON.parse(window.sessionStorage.getItem('last-search') || '{}');
+                delete memory[pathname];
+                window.sessionStorage.setItem('last-search', JSON.stringify(memory));
+            } catch (e) {}
+            window.location.href = pathname;
+            return '';
+        }
+        """ % json.dumps(PAGE_ID_PREFIX),
+        Output("reset-dummy", "children"), Input("reset-tab", "n_clicks"), State("url", "pathname"),
+        prevent_initial_call=True)
 
     @app.callback(Output("filters", "data"), Input("flt-fdr", "value"), Input("flt-min-size", "value"),
                   Input("flt-noise", "value"))
@@ -110,10 +159,8 @@ def create_app(bundle_dir: str) -> Dash:
     @app.callback(Output("global-search", "options"), Input("global-search", "search_value"),
                   State("global-search", "value"))
     def search_options(query, current):
-        opts = b.search(query or "")
-        if current and not any(o["value"] == current for o in opts):
-            opts = [{"label": current.split(":", 1)[1], "value": current}] + opts
-        return opts
+        opts = b.search(query, limit=300) if query else b.default_options()
+        return b.with_current(opts, current)
 
     @app.callback(Output("url", "href", allow_duplicate=True), Output("global-search", "value"),
                   Input("global-search", "value"), prevent_initial_call=True)

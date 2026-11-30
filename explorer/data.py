@@ -40,7 +40,7 @@ class Bundle:
             self.manifest: Dict = json.load(fh)
         if self.manifest.get("schema_version") != SUPPORTED_SCHEMA:
             raise ValueError(f"Bundle schema {self.manifest.get('schema_version')} is not supported by this explorer "
-                             f"(expects {SUPPORTED_SCHEMA}); rebuild it with `python -m tools.cli build-explorer --force`.")
+                             f"(expects {SUPPORTED_SCHEMA}); rebuild it with `jgi-integrate build-explorer --force`.")
         d = self.dir
         self.samples = _read(d, "samples", "sample_id")
         self.sample_meta = _read(d, "sample_metadata", "sample_id")
@@ -135,13 +135,27 @@ class Bundle:
         idx = pd.concat(parts, ignore_index=True)
         idx["hay"] = idx["label"].str.lower()
         idx["rank"] = idx["kind"].map({"group": 0, "term": 1, "feature": 2})
+        # browse order for the lists shown before typing
+        size = pd.Series(np.nan, index=idx.index)
+        is_g, is_t, is_f = idx["kind"] == "group", idx["kind"] == "term", idx["kind"] == "feature"
+        size[is_g] = idx.loc[is_g, "value"].str[6:].map(g["size"]).to_numpy()
+        if not t.empty:
+            size[is_t] = idx.loc[is_t, "value"].str[5:].map(t["n_features"]).to_numpy()
+        fk = idx.loc[is_f, "value"].str[8:]
+        size[is_f] = (f["group"].notna().astype(float) * 2 + f["kME"].fillna(0)).reindex(fk).to_numpy()
+        self._default_order = idx.assign(_size=size).sort_values(["rank", "_size", "label"],
+                                                                ascending=[True, False, True])
         return idx
 
-    def search(self, query: str, kinds: Optional[List[str]] = None, limit: int = 60) -> List[Dict]:
+    def search(self, query: str, kinds: Optional[List[str]] = None, limit: int = 60,
+               ann_type: Optional[str] = None) -> List[Dict]:
+        """Token search over features, groups and terms; ``ann_type`` restricts terms to one annotation type."""
         if not query or len(query.strip()) < 2:
             return []
         q = query.strip().lower()
         idx = self._search if not kinds else self._search[self._search["kind"].isin(kinds)]
+        if ann_type:
+            idx = idx[idx["value"].str.startswith(f"term:{ann_type}::")]
         mask = None
         for tok in q.split():  # every word must match, in any order
             m = idx["hay"].str.contains(tok, regex=False)
@@ -151,6 +165,43 @@ class Bundle:
         phrase = hits["hay"].str.contains(q, regex=False)
         hits = hits.assign(k1=~exact_id, k2=~phrase).sort_values(["k1", "k2", "rank", "label"]).head(limit)
         return [{"label": l, "value": v} for l, v in zip(hits["label"], hits["value"])]
+
+    DEFAULT_LIMIT = 1000
+
+    def default_options(self, kinds: Optional[List[str]] = None, ann_type: Optional[str] = None,
+                        limit: int = DEFAULT_LIMIT, strip_kind: bool = False) -> List[Dict]:
+        """What a search dropdown shows before anything is typed: groups (largest first), terms (most
+        features first) and features (grouped, most typical first), up to ``limit`` options, ending
+        with a disabled hint when more can be found by typing. ``strip_kind`` returns bare values
+        (``kegg_module::M00001`` rather than ``term:kegg_module::M00001``)."""
+        idx = self._default_order
+        if kinds:
+            idx = idx[idx["kind"].isin(kinds)]
+        if ann_type:
+            idx = idx[idx["value"].str.startswith(f"term:{ann_type}::")]
+        total = len(idx)
+        top = idx.head(limit)
+        opts = [{"label": l, "value": v.split(":", 1)[1] if strip_kind else v} for l, v in zip(top["label"], top["value"])]
+        if total > limit:
+            opts.append({"label": f"… {total - limit:,} more: type to search them", "value": "__more__",
+                         "disabled": True})
+        return opts
+
+    def option_label(self, value: str) -> str:
+        """Readable label for a dropdown value (``term:…``, ``feature:…``, ``group:…`` or bare)."""
+        kind, key = value.split(":", 1) if value.split(":", 1)[0] in ("term", "feature", "group") else (None, value)
+        if kind == "term" or (kind is None and "::" in key):
+            return f"{self.ann_label.get(key.split('::', 1)[0], '')} · {self.term_label(key, 110)}".strip(" ·")
+        if kind == "group" or (kind is None and key in self.groups.index):
+            return f"Group · {key}"
+        return self.feature_label(key)
+
+    def with_current(self, opts: List[Dict], current, strip_kind: bool = False) -> List[Dict]:
+        """Make sure the selected value(s) are among the options, with readable labels."""
+        values = [] if current is None else (current if isinstance(current, list) else [current])
+        have = {o["value"] for o in opts}
+        extra = [{"label": self.option_label(v), "value": v} for v in values if v and v not in have]
+        return extra + opts
 
     # ---- members & annotations ----------------------------------------------------------------
     def group_members(self, group: str) -> pd.DataFrame:
