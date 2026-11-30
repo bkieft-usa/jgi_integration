@@ -21,8 +21,7 @@ IMAGE=${IMAGE:-docker://ghcr.io/bkieft-usa/jgi-integration:latest}
 RUNTIME=${RUNTIME:-apptainer}
 EXTRA_ARGS=${EXTRA_ARGS:-}          # e.g. "--stop-after group_features" or "--start-at enrich"
 
-CMD="python -m tools.cli run --config-dir /home/jovyan/work/input_data/config \
-     --log-file /home/jovyan/work/output_data/run_${SLURM_JOB_ID:-local}.log ${EXTRA_ARGS}"
+CMD="jgi-integrate run --config-dir /home/jovyan/work/input_data/config --log-file /home/jovyan/work/output_data/run_${SLURM_JOB_ID:-local}.log ${EXTRA_ARGS}"
 
 case "$RUNTIME" in
   apptainer|singularity)
@@ -40,4 +39,4 @@ case "$RUNTIME" in
 esac
 
 echo "Done. To explore: copy <output>/<project>/Dataset_Processing--*/Analysis--*/explorer/ to your laptop and run"
-echo "  python -m tools.cli explore --bundle <that folder>   (or use an SSH tunnel: ssh -L 8050:localhost:8050 <host>)"
+echo "  jgi-integrate explore --bundle <that folder>   (or use an SSH tunnel: ssh -L 8050:localhost:8050 <host>)"
