@@ -122,3 +122,24 @@ def test_start_and_stop_explorer_in_background(tmp_path, monkeypatch):
         assert el.stop_explorer(port)
     assert not el._port_open(port)
     assert not el.stop_explorer(port)
+
+
+def test_directory_defaults_come_from_jgi_config_dir(tmp_path, monkeypatch):
+    from tools import cli
+    cfg = tmp_path / "input_data" / "config"
+    cfg.mkdir(parents=True)
+    out = tmp_path / "output_data"
+    (cfg / "project.yml").write_text(yaml.safe_dump({"user_settings": {"project_name": "Proj"},
+                                                     "project": {"results_path": str(out)}}))
+    monkeypatch.delenv("JGI_CONFIG_DIR", raising=False)
+    with pytest.raises(SystemExit, match="--config-dir"):
+        cli.default_config_dir()
+    monkeypatch.setenv("JGI_CONFIG_DIR", str(cfg))
+    assert cli.default_config_dir() == str(cfg)
+    assert cli.default_results_dir() == str(out)
+    assert cli.default_project_dir() == os.path.join(str(out), "Proj")
+    # -d/-a alone find the run under results_path/project_name
+    a = make_run(str(out))
+    assert resolve_analysis_dir(build_parser().parse_args(["explore", "-d", "aaaaaaaa", "-a", "bbbbbbbb"])) == a
+    with pytest.raises(SystemExit, match="jgi-integrate list"):
+        resolve_analysis_dir(build_parser().parse_args(["explore"]))
