@@ -1,7 +1,7 @@
 """Build the explorer bundle: everything the Dash explorer needs, precomputed.
 
 The bundle (``<analysis_dir>/explorer/``) is self-contained: copy the folder anywhere and
-open it with ``python -m tools.cli explore --bundle <folder>``.
+open it with ``jgi-integrate explore --bundle <folder>``.
 
 Statistics (see the explorer's Methods page for the full description):
 * features, group eigengenes and term eigengenes vs metadata: moderated linear model
@@ -294,7 +294,9 @@ def build_explorer_bundle(
     else:
         network_kind = "knn"
         edges = net.knn_edges(run.z_selected.reindex(network_nodes).dropna(how="all"), k=int(cfg["network_k"]))
-    xy = net.layout(network_nodes, edges, seed=cfg["seed"])
+    # real networks: plain force-directed layout; derived networks: one cluster per group (the clustering's result)
+    xy = net.layout(network_nodes, edges, seed=cfg["seed"]) if network_kind == "real" else \
+        net.grouped_layout(groups.reindex(network_nodes), edges, seed=cfg["seed"])
     tick("network layout", t0)
     t0 = time.time()
     dtype_of = pd.Series(network_nodes.str.split("_").str[0], index=network_nodes)

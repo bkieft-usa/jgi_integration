@@ -112,6 +112,59 @@ def layout(nodes: Iterable[str], edges: pd.DataFrame, seed: int = 0) -> pd.DataF
     return pd.DataFrame(pos, index=nodes, columns=["x", "y"])
 
 
+def grouped_layout(groups: pd.Series, edges: pd.DataFrame, seed: int = 0) -> pd.DataFrame:
+    """Two-level ("group-in-a-box") layout for a network whose groups came from clustering.
+
+    Each group is laid out on its own (its within-group edges, via :func:`layout`) inside a
+    disc whose area is proportional to its size; the discs are placed by a force-directed
+    layout of the group-level graph (edge weight = number of edges between two groups) and
+    pushed apart until they no longer overlap. Groups are therefore always distinct clusters,
+    and related groups sit near each other.
+    """
+    import igraph as ig
+
+    groups = groups.astype(str)
+    names = pd.Index(pd.unique(groups.to_numpy()))
+    e = edges[edges["source"].isin(groups.index) & edges["target"].isin(groups.index)]
+    gs, gt = groups.reindex(e["source"]).to_numpy(), groups.reindex(e["target"]).to_numpy()
+    within = gs == gt
+    # group-level graph
+    between = pd.DataFrame({"a": np.minimum(names.get_indexer(gs[~within]), names.get_indexer(gt[~within])),
+                            "b": np.maximum(names.get_indexer(gs[~within]), names.get_indexer(gt[~within]))})
+    counts = between.value_counts().reset_index(name="n") if len(between) else pd.DataFrame(columns=["a", "b", "n"])
+    G = ig.Graph(n=len(names), edges=list(zip(counts["a"], counts["b"])))
+    random.seed(seed)
+    centers = np.asarray(G.layout_fruchterman_reingold(weights=counts["n"].to_numpy(dtype=float) if len(counts) else None,
+                                                       niter=1000).coords) if len(names) > 1 else np.zeros((1, 2))
+    size = groups.value_counts().reindex(names).to_numpy(dtype=float)
+    radius = np.sqrt(size) * 1.1 + 1.0
+    centers = centers - np.median(centers, axis=0)
+    centers = centers / (np.quantile(np.linalg.norm(centers, axis=1), 0.9) or 1.0) * np.sqrt(size.sum())
+
+    def separate(c, rounds):
+        for _ in range(rounds):  # push overlapping discs apart
+            d = c[:, None, :] - c[None, :, :]
+            dist = np.linalg.norm(d, axis=2) + np.eye(len(names))
+            overlap = np.clip(radius[:, None] + radius[None, :] + 0.5 - dist, 0, None)
+            np.fill_diagonal(overlap, 0)
+            if overlap.max() < 1e-3:
+                break
+            c = c + (d / dist[:, :, None] * overlap[:, :, None] / 2).sum(axis=1)
+        return c
+
+    centers = separate(centers, 200)
+    for _ in range(150):  # compaction: pull toward the centre, keep discs apart -> tight, order kept
+        centers = separate(centers * 0.97, 5)
+    pos = []
+    for gi, g in enumerate(names):
+        members = groups.index[groups.to_numpy() == g]
+        xy = layout(members, e[within & (gs == g)], seed=seed)
+        arr = xy.to_numpy() - xy.to_numpy().mean(axis=0)
+        span = np.linalg.norm(arr, axis=1).max() or 1.0
+        pos.append(pd.DataFrame(arr / span * (radius[gi] - 0.5) + centers[gi], index=xy.index, columns=["x", "y"]))
+    return pd.concat(pos)
+
+
 def _spread(xy: np.ndarray, min_dist: float = 0.9, iterations: int = 150, seed: int = 0) -> np.ndarray:
     """Push apart nodes closer than ``min_dist``. Features with identical neighbours (e.g. many
     genes linked to the same few metabolites) get identical force-directed positions; this turns
@@ -158,28 +211,38 @@ def vote_background(long_ann: pd.DataFrame, network_nodes: Iterable[str]) -> Dic
 
 
 def votes_from_neighbors(neighbors: Iterable[str], long_ann: pd.DataFrame, background: Dict[str, dict],
-                         ann_types: Optional[List[str]] = None) -> pd.DataFrame:
+                         ann_types: Optional[List[str]] = None,
+                         weights: Optional[Dict[str, float]] = None) -> pd.DataFrame:
     """Neighbour-voting test for one feature, given its neighbours.
 
     For each annotation type, ``n`` = neighbours annotated with that type; for each term among
     them, ``k`` = neighbours carrying it. ``p`` = P(X >= k), X ~ Hypergeometric(N, K, n).
-    Returns ``ann_type, term_id, term_name, k, n, K, N, share, p`` (no FDR: one feature).
+    ``supporting`` lists the neighbours that carry the term (strongest ``weights`` first, with the
+    weight shown when given). Returns ``ann_type, term_id, term_name, k, n, K, N, share, p,
+    supporting`` (no FDR: one feature).
     """
     nb = set(map(str, neighbors))
+    weights = weights or {}
     sub = long_ann[long_ann["feature_id"].isin(nb)]
     if ann_types is not None:
         sub = sub[sub["ann_type"].isin(ann_types)]
+
+    def supporting(ids) -> str:
+        ids = sorted(set(ids), key=lambda f: (-weights.get(f, 0.0), f))
+        return "; ".join(f"{f} (r {weights[f]:.2f})" if f in weights else f for f in ids)
+
     rows = []
     for at, grp in sub.groupby("ann_type"):
         bg = background.get(at)
         if not bg:
             continue
         n = len(nb & bg["members"])
-        k = grp.groupby("term_id").agg(k=("feature_id", "nunique"), term_name=("term_name", "first")).reset_index()
+        k = grp.groupby("term_id").agg(k=("feature_id", "nunique"), term_name=("term_name", "first"),
+                                       supporting=("feature_id", supporting)).reset_index()
         k["ann_type"], k["n"], k["N"] = at, n, bg["N"]
         k["K"] = k["term_id"].map(bg["K"]).fillna(k["k"]).astype(int)
         rows.append(k)
-    cols = ["ann_type", "term_id", "term_name", "k", "n", "K", "N", "share", "p"]
+    cols = ["ann_type", "term_id", "term_name", "k", "n", "K", "N", "share", "p", "supporting"]
     if not rows:
         return pd.DataFrame(columns=cols)
     df = pd.concat(rows, ignore_index=True)

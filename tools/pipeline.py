@@ -1,7 +1,7 @@
 """The integration workflow as an ordered list of stages.
 
 Both ``notebooks/workflow.ipynb`` (one stage per cell, with live figures) and the CLI
-(``python -m tools.cli run``, headless) call these same functions, so the two entry
+(``jgi-integrate run``, headless) call these same functions, so the two entry
 points cannot drift apart.
 """
 from __future__ import annotations

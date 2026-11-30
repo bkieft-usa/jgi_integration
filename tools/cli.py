@@ -1,10 +1,13 @@
 """Command-line interface for the JGI integration workflow.
 
-    python -m tools.cli list            --results-dir DIR
-    python -m tools.cli run             --config-dir DIR [--data-processing-hash H --analysis-hash H]
-    python -m tools.cli build-explorer  (--analysis-dir DIR | --project-dir DIR -d H -a H)
-    python -m tools.cli explore         (--bundle DIR | --analysis-dir DIR | --project-dir DIR -d H -a H)
+    jgi-integrate list            [--results-dir DIR]
+    jgi-integrate run             [--config-dir DIR] [-d H -a H]
+    jgi-integrate build-explorer  (-d H -a H [--project-dir DIR] | --analysis-dir DIR)
+    jgi-integrate explore         (-d H -a H [--project-dir DIR] | --analysis-dir DIR | --bundle DIR)
 
+In the container every directory option has a default: --config-dir is $JGI_CONFIG_DIR
+(input_data/config), and the results and project directories come from its project.yml
+(results_path, results_path/project_name).
 ``run`` executes every pipeline stage headlessly (figures are written to disk, never
 displayed) and finishes by building the explorer bundle. ``explore`` serves the
 interactive Dash explorer for one run, building its bundle first if needed.
@@ -50,17 +53,47 @@ def _silence_notebook_display() -> None:
     hlp.display = lambda *args, **kwargs: None
 
 
+# ---- default directories ------------------------------------------------------------
+
+def default_config_dir() -> str:
+    """The project's input config folder: $JGI_CONFIG_DIR (set in the container image)."""
+    path = os.environ.get("JGI_CONFIG_DIR")
+    if not path:
+        raise SystemExit("No config folder given: pass --config-dir (the container sets JGI_CONFIG_DIR instead).")
+    if not os.path.isfile(os.path.join(path, "project.yml")):
+        raise SystemExit(f"No project.yml in {path} (from JGI_CONFIG_DIR); pass --config-dir.")
+    return path
+
+
+def _project_yml(config_dir: str) -> dict:
+    import yaml
+    with open(os.path.join(config_dir, "project.yml")) as fh:
+        return yaml.safe_load(fh) or {}
+
+
+def default_results_dir() -> str:
+    """``results_path`` from the default config's project.yml."""
+    return _project_yml(default_config_dir())["project"]["results_path"]
+
+
+def default_project_dir() -> str:
+    """``<results_path>/<project_name>`` from the default config's project.yml."""
+    cfg = _project_yml(default_config_dir())
+    return os.path.join(cfg["project"]["results_path"], cfg["user_settings"]["project_name"])
+
+
 # ---- run identification -----------------------------------------------------------
 
 def resolve_analysis_dir(args) -> str:
     if getattr(args, "analysis_dir", None):
         path = os.path.abspath(args.analysis_dir)
-    elif getattr(args, "project_dir", None) and args.data_processing_hash and args.analysis_hash:
-        path = os.path.join(os.path.abspath(args.project_dir), f"Dataset_Processing--{args.data_processing_hash}",
+    elif args.data_processing_hash and args.analysis_hash:
+        project_dir = os.path.abspath(args.project_dir or default_project_dir())
+        path = os.path.join(project_dir, f"Dataset_Processing--{args.data_processing_hash}",
                             f"Analysis--{args.analysis_hash}")
     else:
-        raise SystemExit("Identify the run with --analysis-dir, or --project-dir with "
-                         "--data-processing-hash and --analysis-hash.")
+        raise SystemExit("Identify the run with -d/--data-processing-hash and -a/--analysis-hash "
+                         "(see `jgi-integrate list`), or with --analysis-dir.")
     if not os.path.isdir(path):
         raise SystemExit(f"Analysis directory not found: {path}")
     return path
@@ -113,9 +146,10 @@ def _load_explorer_config(path: Optional[str]) -> dict:
 def cmd_list(args) -> int:
     import pandas as pd
     from tools.runs import list_runs
-    runs = list_runs(args.results_dir)
+    results_dir = args.results_dir or default_results_dir()
+    runs = list_runs(results_dir)
     if runs.empty:
-        print(f"No runs found under {args.results_dir}")
+        print(f"No runs found under {results_dir}")
         return 0
     with pd.option_context("display.max_rows", None, "display.width", 200, "display.max_colwidth", 60):
         cols = [c for c in runs.columns if c != "analysis_dir" or args.paths]
@@ -131,7 +165,11 @@ def cmd_run(args) -> int:
     _quiet_module_handlers()
     if (args.data_processing_hash is None) != (args.analysis_hash is None):
         raise SystemExit("--data-processing-hash and --analysis-hash must be given together.")
-    project = objs.Project(config_dir=args.config_dir, data_processing_hash=args.data_processing_hash,
+    config_dir = args.config_dir
+    if config_dir is None:
+        # a saved run is resumed from the snapshot of its configs, not the (possibly edited) input files
+        config_dir = os.path.join(default_project_dir(), "configs") if args.analysis_hash else default_config_dir()
+    project = objs.Project(config_dir=config_dir, data_processing_hash=args.data_processing_hash,
                            analysis_hash=args.analysis_hash, overwrite=args.overwrite)
     skip = list(args.skip or [])
     if args.no_explorer:
@@ -140,10 +178,8 @@ def cmd_run(args) -> int:
                            explorer_config=_load_explorer_config(args.explorer_config), argv=sys.argv)
     log.info(f"Run complete: Dataset_Processing--{project.data_processing_hash} / Analysis--{project.analysis_hash}")
     log.info(f"Stage timings (s): {timings}")
-    import shutil
-    exe = "jgi-integrate" if shutil.which("jgi-integrate") else "python -m tools.cli"
-    print(f"\nExplore this run with:\n  {exe} explore --project-dir {project.project_dir} "
-          f"-d {project.data_processing_hash} -a {project.analysis_hash}")
+    print(f"\nExplore this run with:\n  jgi-integrate explore -d {project.data_processing_hash} "
+          f"-a {project.analysis_hash}")
     return 0
 
 
@@ -187,7 +223,8 @@ def cmd_explore(args) -> int:
 
 def _add_run_id_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--analysis-dir", help="Path to a Dataset_Processing--*/Analysis--* directory")
-    p.add_argument("--project-dir", help="<results_path>/<project_name> (use with the two hashes)")
+    p.add_argument("--project-dir", help="<results_path>/<project_name>, used with the two hashes "
+                                         "(default: from project.yml in $JGI_CONFIG_DIR)")
     p.add_argument("-d", "--data-processing-hash", help="Dataset_Processing hash (8 hex characters)")
     p.add_argument("-a", "--analysis-hash", help="Analysis hash (8 hex characters)")
 
@@ -199,14 +236,16 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p = sub.add_parser("list", help="List runs (hash pairs) under a results directory")
-    p.add_argument("--results-dir", required=True, help="project.results_path from project.yml")
+    p.add_argument("--results-dir", help="Folder holding the project folders "
+                                         "(default: results_path from project.yml in $JGI_CONFIG_DIR)")
     p.add_argument("--paths", action="store_true", help="Also print analysis directory paths")
     p.set_defaults(func=cmd_list)
 
     p = sub.add_parser("run", help="Run the full workflow headlessly (ends by building the explorer bundle)")
-    p.add_argument("--config-dir", required=True,
+    p.add_argument("--config-dir",
                    help="Directory with project.yml, data_processing.yml, analysis.yml; or a project's "
-                        "persistent configs/ directory when resuming with hashes")
+                        "persistent configs/ directory when resuming with hashes. Default: $JGI_CONFIG_DIR, "
+                        "or <results_path>/<project_name>/configs when -d/-a are given")
     p.add_argument("-d", "--data-processing-hash", help="Resume/re-run a saved configuration")
     p.add_argument("-a", "--analysis-hash", help="Resume/re-run a saved configuration")
     p.add_argument("--overwrite", action="store_true", help="Recompute stages even if outputs exist")
