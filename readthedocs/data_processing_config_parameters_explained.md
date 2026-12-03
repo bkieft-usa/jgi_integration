@@ -62,7 +62,7 @@ The workflow combines available peak-height tables across the configured chromat
 
 ## GFF Identifier Fields <a id="gff-identifier-fields"></a>
 
-`datasets.<dataset_name>.gff_quant_id` and `datasets.<dataset_name>.gff_annot_id` apply to `tx` and `px` datasets only.
+`datasets.<dataset_name>.gff_quant_id`, `gff_annot_id` and `gff_feature_type` apply to `tx` and `px` datasets only.
 
 These two keys tell the pipeline which attribute in column 9 of the GFF3 file corresponds to the feature IDs used in each input file.  They are independent so that datasets where the quantitative data and the annotation files use different GFF attributes can be handled without any pre-processing.
 
@@ -70,6 +70,7 @@ These two keys tell the pipeline which attribute in column 9 of the GFF3 file co
 |------------|------|---------|-------------|
 | `gff_quant_id` | string | first column header of `counts.csv` / `peak-height.csv` | GFF9 attribute whose values appear as the **first column of the quantitative data file** (e.g. `counts.csv`). These values become the `transcriptome_id` entries in the annotation table and must match the feature IDs in the integrated data matrix. |
 | `gff_annot_id` | string | same as `gff_quant_id` | GFF9 attribute whose values appear as the **first column of the annotation files** (e.g. `*_annotation_table.tsv`). When this differs from `gff_quant_id`, the GFF3 is scanned to build a bridge that re-keys each annotation row to the corresponding quant-data identifier before the annotation table is written. |
+| `gff_feature_type` | string | blank (keep all rows) | Keep only GFF3 rows whose third column equals this value, so each feature is read once. Use the record type that carries the `gff_quant_id` attribute: usually `CDS` for bacteria, `gene` for algae, `mRNA` for plants. |
 
 **Common examples**
 
@@ -143,6 +144,7 @@ datasets:
     input_state: raw
     gff_quant_id: locus_tag   # GFF9 attribute matching the first column of counts.csv
     gff_annot_id: locus_tag   # GFF9 attribute matching the first column of annotation files
+    gff_feature_type: CDS     # GFF3 record type carrying these attributes
     normalization_parameters:
       filtering:
         presence_min_percent: 20
@@ -166,6 +168,7 @@ datasets:
     input_state: raw
     gff_quant_id: locus_tag   # GFF9 attribute matching the first column of peak-height.csv
     gff_annot_id: protein_id  # GFF9 attribute matching the first column of annotation files
+    gff_feature_type: CDS     # GFF3 record type carrying these attributes
     normalization_parameters:
       filtering:
         presence_min_percent: 20

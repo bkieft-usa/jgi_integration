@@ -45,12 +45,11 @@ project:
   dataset_list:
     - tx
     - mx
-  genome_type: microbe
   PI_name: Smith
   proposal_ID: 123456
   results_path: /home/jovyan/work/output_data
   raw_data_path: /home/jovyan/work/input_data/raw_data
-  link_table: /home/jovyan/work/input_data/link_table/link_table.csv
+  link_table: /home/jovyan/work/input_data/link_table.csv
 ```
 
 ---

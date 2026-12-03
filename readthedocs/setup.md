@@ -35,13 +35,11 @@ project_data/
 │   └── raw_data/
 │       ├── transcriptomics/          # dataset_dir for datasets.tx
 │       │   ├── counts.csv
-│       │   ├── raw_metadata.csv
 │       │   ├── genes.gff3             # recommended/needed for ID mapping
 │       │   └── *_annotation_table.tsv # organism-specific; see below
 │       └── metabolomics/              # dataset_dir for datasets.mx
 │           └── <chromatography>/      # e.g. HILIC, C18
 │               ├── *peak-height*.csv
-│               ├── *_metadata.tab
 │               └── <library-folder>/
 │                   └── *library-results.tsv
 └── output_data/                       # created/filled by workflow
@@ -49,23 +47,23 @@ project_data/
 
 The names `transcriptomics` and `metabolomics` are the defaults in the example data-processing config, not fixed API names. If you change either `dataset_dir`, use that exact folder name beneath `raw_data`. Each chromatography folder name must match an entry in `datasets.mx.chromatography`.
 
+Sample metadata comes only from the link table (see [Metadata Link Table](#metadata-link-table)); no per-dataset metadata files are needed. Other files in the raw-data folders, such as JGI `*_metadata.tab` or `raw_metadata.csv` files, are ignored.
+
 ## **Transcriptomics Input**
 
 The current workflow reads `raw_data/<tx dataset_dir>/counts.csv` as a comma-separated file. Its first column contains gene identifiers; all remaining columns are numeric sample counts. The workflow renames the first column to `GeneID` and adds the `tx_` prefix to IDs that do not already have it. Sample-column names are the raw TX sample names used in the link table.
 
-Place the staged, non-empty transcriptomics sample metadata at `raw_data/<tx dataset_dir>/raw_metadata.csv`. It is read as CSV; keep source metadata fields, including `APID` when available. This file is required even though sample-to-sample integration is driven by the link table.
-
 ### **Transcript Annotation Files by Origin**
 
-Set `project.genome_type` in `config/project.yml` to `microbe`, `plant`, or `algal`. For bacterial data use `microbe`. `metagenome` annotation processing is not implemented.
+All annotation tables are tab-separated (`.tsv`) and must be placed directly in the transcriptomics raw-data directory. At least one supported annotation table and a matching GFF3 file are required. The first column header in every annotation table must exactly match the first column header in `counts.csv`; its values must use the same identifiers. Set `datasets.tx.gff_quant_id` (and `gff_annot_id`) in `config/data_processing.yml` to the GFF3 attribute holding those identifiers.
 
-All annotation tables are tab-separated (`.tsv`) and must be placed directly in the transcriptomics raw-data directory. At least one supported annotation table and a matching GFF3 file are required. The first column header in every annotation table must exactly match the first column header in `counts.csv`; its values must use the same identifiers. That header also selects the GFF3 attribute used as the transcriptomics ID. The attribute must be present on the organism's supported GFF3 records: `CDS` for microbes, `gene` for algae, and `mRNA` for plants.
+Set `datasets.tx.gff_feature_type` to the GFF3 record type (third column) that carries that attribute, so each feature is read once: usually `CDS` for bacteria, `gene` for algae, and `mRNA` for plants. Metagenome annotation processing is not implemented.
 
-| Origin / `genome_type` | Supported annotation files and required source columns | GFF3 mapping |
+| Origin / typical `gff_feature_type` | Supported annotation files and required source columns | GFF3 mapping |
 |---|---|---|
-| Bacteria / `microbe` | Filenames containing `cog_annotation_table`: the counts identifier, `cog_id`, `cog_name`; `ipr_annotation_table`: the counts identifier, `iprid`, `iprdesc`, `go_info`; `kegg_annotation_table`: the counts identifier, `ko_id`, `ko_name`; `pfam_annotation_table`: the counts identifier, `pfam_id`, `pfam_name`; `tigrfam_annotation_table`: the counts identifier, `tigrfam_id`, `tigrfam_name`. | The selected identifier attribute must be on GFF3 `CDS` records; `product` is used as the display name. |
-| Algal / `algal` | `go_annotation_table`: the counts identifier, `gotermId`, `goName`, `gotermType`, `goAcc`; `ipr_annotation_table`: the counts identifier, `iprId`, `iprDesc`; `kegg_annotation_table`: the counts identifier, `ecNum`, `definition`; `kog_annotation_table`: the counts identifier, `kogid`, `kogdefline`. | The selected identifier attribute must be on GFF3 `gene` records; `product_name` is used as the display name. |
-| Plant / `plant` | `kegg_annotation_table.tsv` with the counts identifier as its first column; optional annotation columns include `Pfam`, `Panther`, `KOG`, `KEGG/ec`, `KO`, `GO`, `Best-hit-arabi-name`, `arabi-symbol`, and `arabi-defline`. | The selected identifier attribute must be on GFF3 `mRNA` records; `Name` is used as the display name. |
+| Bacteria / `CDS` | Filenames containing `cog_annotation_table`: the counts identifier, `cog_id`, `cog_name`; `ipr_annotation_table`: the counts identifier, `iprid`, `iprdesc`, `go_info`; `kegg_annotation_table`: the counts identifier, `ko_id`, `ko_name`; `pfam_annotation_table`: the counts identifier, `pfam_id`, `pfam_name`; `tigrfam_annotation_table`: the counts identifier, `tigrfam_id`, `tigrfam_name`. | The selected identifier attribute must be on GFF3 `CDS` records; `product` is used as the display name. |
+| Algal / `gene` | `go_annotation_table`: the counts identifier, `gotermId`, `goName`, `gotermType`, `goAcc`; `ipr_annotation_table`: the counts identifier, `iprId`, `iprDesc`; `kegg_annotation_table`: the counts identifier, `ecNum`, `definition`; `kog_annotation_table`: the counts identifier, `kogid`, `kogdefline`. | The selected identifier attribute must be on GFF3 `gene` records; `product_name` is used as the display name. |
+| Plant / `mRNA` | `kegg_annotation_table.tsv` with the counts identifier as its first column; optional annotation columns include `Pfam`, `Panther`, `KOG`, `KEGG/ec`, `KO`, `GO`, `Best-hit-arabi-name`, `arabi-symbol`, and `arabi-defline`. | The selected identifier attribute must be on GFF3 `mRNA` records; `Name` is used as the display name. |
 
 Keep the remaining organism-specific source headers shown above. Do not retain a leading `#` on the identifier header unless the `counts.csv` first-column header and the GFF3 attribute use that exact name. The annotation pipeline validates that annotation transcript IDs overlap the IDs in the counts table; mismatched identifiers can stop dataset creation.
 
@@ -77,8 +75,6 @@ The current MX dataset uses untargeted peak-height data. It searches under `raw_
 raw_data/metabolomics/HILIC/
 ├── study_positive_peak-height-filtered-3x-exctrl.csv
 ├── study_negative_peak-height-filtered-3x-exctrl.csv
-├── study_positive_metadata.tab
-├── study_negative_metadata.tab
 └── library-results/
    ├── positive_library-results.tsv
    └── negative_library-results.tsv
@@ -86,13 +82,11 @@ raw_data/metabolomics/HILIC/
 
 The result CSV should be the vendor/JGI peak-height table: its first column is the compound/scan identifier, with one numeric column per sample. Keep the `row m/z` and `row retention time` columns if present; the loader removes them. Sample headers should identify the corresponding `.mzML` files; the loader removes the `.mzML` suffix and ` Peak height` text before matching them to the link table. When multiple chromatography/polarity combinations are configured, feature IDs are suffixed with chromatography and polarity (for example, `mx_123_hilic_neg`), and normalization is performed separately for each combination.
 
-Place polarity metadata as tab-separated `*_metadata.tab` files anywhere beneath the chromatography folder. A single `raw_data/<mx dataset_dir>/raw_metadata.csv` is accepted as a compatibility input if no metadata TSVs are present. Metadata filenames are normalized by removing `.mzML`; they must therefore resolve to the sample names represented in the peak-height table and link table.
-
 FBMN compound annotations are optional and are read from `*/*library-results.tsv` under the MX raw-data directory. The table must include `#Scan#` for matching IDs; fields such as `Compound_Name`, `INCHI`, `InChiKey`, `molecular_formula`, and class fields supply annotations. Without a matching library-results row, the metabolite is retained but its compound annotation fields are unassigned.
 
 ## **Proteomics Input (optional)**
 
-The `px` dataset uses `raw_data/<px dataset_dir>/peak-height.csv` (default `dataset_dir: proteomics`) with the same layout as the other tables: first column is the protein/feature ID, remaining columns are samples. Place a `raw_metadata.csv` beside it as for transcriptomics. Annotation files and formats are identical to the transcriptomics ones (see above) and depend on `project.genome_type`; the first column header of each annotation file must equal the first column header of `peak-height.csv`. Add a `px` column to the link table and a `px` block to `data_processing.yml`, then create the dataset with `objs.PX(project)`.
+The `px` dataset uses `raw_data/<px dataset_dir>/peak-height.csv` (default `dataset_dir: proteomics`) with the same layout as the other tables: first column is the protein/feature ID, remaining columns are samples. Annotation files and formats are identical to the transcriptomics ones (see above), including `gff_quant_id`, `gff_annot_id` and `gff_feature_type` in the `px` block; the first column header of each annotation file must equal the first column header of `peak-height.csv`. Add a `px` column to the link table and a `px` block to `data_processing.yml`, then create the dataset with `objs.PX(project)`.
 
 ## **Metadata Link Table**
 
@@ -108,7 +102,7 @@ sample_03,library_003,,control,day7
 Requirements:
 
 - Include one column for every configured dataset, such as `tx` and `mx`. When multiple MX chromatography/polarity combinations are configured, use one MX column per combination in the form `mx_<chromatography>_<polarity>`, e.g. `mx_hilic_neg`, `mx_c18_pos`; chromatography and `pos`/`neg` are lowercase.
-- Include one shared-name column: `unique_group` (recommended), `shared_sample`, `shared_name`, or `sample`. Every row must have a nonblank shared name.
+- Include a `unique_group` column with the shared sample name. Every row must have a nonblank `unique_group`.
 - Put the raw quantitative-table sample identifier in the dataset column. It must exactly match a sample header after the loader's normalization described above. For MX, this normally means omitting `.mzML` and ` Peak height`; verify the final normalized peak-height column names.
 - Leave a dataset cell blank when that shared sample is absent from that datatype. A raw sample name may appear only once in each dataset column.
 - Remaining columns are sample categories/metadata. Include variables needed for grouping and analysis, and list the desired variables (including `group`) in `user_settings.variable_list` in `project.yml`.
@@ -161,7 +155,7 @@ To use a specific published image instead of the newest, set its tag, e.g. `tag=
 
 ### For developers
 
-**Working on the code.** `./start.command --dev` starts your local `ghcr.io/bkieft-usa/jgi-integration:dev` image with `dev/docker-compose-dev.yml` (copy it from `docker/docker-compose-dev.example.yml`). The dev image, built from `docker/Dockerfile-dev`, contains only the Python environment; the compose file mounts your `jgi_integration` checkout into the container, so code edits take effect without rebuilding. Build it once, and again only when `venv/pyproject.toml` or `venv/uv.lock` change:
+**Working on the code.** `./start.command --dev` starts your local `ghcr.io/bkieft-usa/jgi-integration:dev` image with `dev/docker-compose-dev.yml` (copy it from `docker/docker-compose-dev.example.yml`). The dev image, built from `docker/Dockerfile-dev`, contains the Python environment and container settings (such as `JGI_CONFIG_DIR`, which lets `jgi-integrate` find `input_data/config` without `--config-dir`); the compose file mounts your `jgi_integration` checkout into the container, so code edits take effect without rebuilding. Build it once, and again whenever `docker/Dockerfile-dev`, `venv/pyproject.toml` or `venv/uv.lock` change:
 
 ```sh
 docker build -t ghcr.io/bkieft-usa/jgi-integration:dev -f docker/Dockerfile-dev .
