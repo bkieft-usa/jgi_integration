@@ -3,7 +3,6 @@ from __future__ import annotations
 # --- Standard library imports ---
 import glob
 import gzip
-import importlib.util
 import io
 import itertools
 from itertools import combinations
@@ -13,7 +12,6 @@ import random
 import time
 import textwrap
 import shutil
-import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -3537,176 +3535,6 @@ def get_mx_data(
     return mx_data
 
 
-def load_raw_metadata(
-    input_dir: str,
-    output_dir: str,
-    output_filename: str = "raw_metadata.csv",
-) -> pd.DataFrame:
-    """Load a pre-staged dataset metadata table from ``raw_metadata.csv``."""
-    metadata_path = Path(input_dir) / "raw_metadata.csv"
-    if not metadata_path.is_file():
-        log.warning(
-            "Required raw metadata file is missing: %s. "
-            "Stage it before running the workflow.",
-            metadata_path,
-        )
-        raise FileNotFoundError(f"Required raw metadata file not found: {metadata_path}")
-
-    metadata = pd.read_csv(metadata_path)
-    if metadata.empty:
-        log.warning("Raw metadata file is empty: %s", metadata_path)
-        raise ValueError(f"Raw metadata file is empty: {metadata_path}")
-
-    write_integration_file(
-        data=metadata,
-        output_dir=output_dir,
-        filename=output_filename,
-        indexing=False,
-    )
-    log.info("Raw metadata loaded from %s", metadata_path)
-    return metadata
-
-
-def load_mx_metadata(
-    input_dir: str,
-    chromatography,
-    output_dir: str,
-    output_filename: str = "raw_metadata.csv",
-) -> pd.DataFrame:
-    """Load and merge pre-staged MX metadata files for all polarities.
-
-    The data-gathering workflow may stage one polarity-specific metadata file
-    such as ``*_positive_metadata.tab`` and ``*_negative_metadata.tab`` below
-    each configured chromatography directory. A single ``raw_metadata.csv``
-    is also accepted for compatibility. Metadata is normalized using the
-    original MX transformations, concatenated, and de-duplicated before being
-    cached.
-    """
-    chromatography_names = normalize_mx_config_values(chromatography, "chromatography")
-    chromatography_dirs = [Path(input_dir) / chrom for chrom in chromatography_names]
-    metadata_files = sorted(
-        metadata_path
-        for chromatography_dir in chromatography_dirs
-        for metadata_path in chromatography_dir.glob("**/*_metadata.tab")
-    )
-    metadata_sep = "\t"
-    if not metadata_files:
-        metadata_files = sorted((Path(input_dir)).glob("raw_metadata.csv"))
-        metadata_sep = None
-    if not metadata_files:
-        log.warning(
-            "No MX metadata files found under %s. Expected polarity-specific "
-            "*_metadata.tab files or raw_metadata.csv.",
-            chromatography_dirs,
-        )
-        raise FileNotFoundError(
-            f"No MX metadata files found under {chromatography_dirs}"
-        )
-
-    metadata_tables = []
-    for metadata_path in metadata_files:
-        metadata = pd.read_csv(
-            metadata_path,
-            sep=metadata_sep if metadata_sep is not None else None,
-            engine="python",
-        )
-        metadata.columns = metadata.columns.str.replace(
-            "ATTRIBUTE_sampletype", "full_sample_metadata"
-        )
-        if "filename" in metadata.columns:
-            metadata["filename"] = metadata["filename"].astype(str).str.replace(
-                ".mzML", "", regex=False
-            )
-        if "file" not in metadata.columns and len(metadata.columns) > 0:
-            metadata = metadata.rename(columns={metadata.columns[0]: "file"})
-        metadata_tables.append(metadata)
-
-    merged_metadata = pd.concat(metadata_tables, axis=0, ignore_index=True)
-    merged_metadata = merged_metadata.drop_duplicates().reset_index(drop=True)
-    if "ix" in merged_metadata.columns:
-        merged_metadata = merged_metadata.drop(columns="ix")
-    merged_metadata.insert(0, "ix", merged_metadata.index + 1)
-
-    write_integration_file(
-        data=merged_metadata,
-        output_dir=output_dir,
-        filename=output_filename,
-        indexing=False,
-    )
-    log.info("Merged MX metadata from %s", metadata_files)
-    return merged_metadata
-
-def get_mx_metadata(
-    output_filename: str,
-    output_dir: str,
-    input_dir: str,
-    chromatography,
-    polarity,
-) -> pd.DataFrame:
-    """
-    Load MX metadata from extracted files, optionally filtered.
-
-    Args:
-        output_filename (str): Output filename for MX metadata.
-        output_dir (str): MX data directory.
-        input_dir (str): Input directory containing MX data.
-        chromatography (str): Chromatography type.
-        polarity (str): Polarity.
-
-    Returns:
-        pd.DataFrame: MX metadata DataFrame.
-    """
-
-    chromatographies = normalize_mx_config_values(chromatography, "chromatography")
-    polarities = normalize_mx_polarities(polarity)
-    mx_metadata_files = []
-    for chrom in chromatographies:
-        chrom_metadata_files = glob.glob(
-            os.path.expanduser(f"{input_dir}/{chrom}/**/*_metadata.tab"),
-            recursive=True,
-        )
-        for metadata_file in chrom_metadata_files:
-            file_path = metadata_file.lower()
-            if any(
-                ("positive" if code == "POS" else "negative") in file_path
-                for code in polarities
-            ):
-                mx_metadata_files.append(metadata_file)
-    mx_metadata_files = sorted(set(mx_metadata_files))
-
-    if mx_metadata_files:
-        if len(mx_metadata_files) > 1:
-            multiploarity_metadata = []
-            for mx_metadata_file in mx_metadata_files:
-                mx_metadataset = pd.read_csv(mx_metadata_file, sep='\t')
-                mx_metadata = mx_metadataset.copy()
-                mx_metadata.columns = mx_metadata.columns.str.replace('ATTRIBUTE_sampletype', 'full_sample_metadata')
-                mx_metadata['filename'] = mx_metadata['filename'].str.replace('.mzML', '', regex=False)
-                mx_metadata = mx_metadata.rename(columns={mx_metadata.columns[0]: 'file'})
-                mx_metadata.insert(0, 'ix', mx_metadata.index + 1)
-                multiploarity_metadata.append(mx_metadata)
-            multiploarity_metadatum = pd.concat(multiploarity_metadata, axis=0)
-            multiploarity_metadatum.drop_duplicates(inplace=True)
-            log.info(f"MX metadata loaded from {mx_metadata_files}")
-            write_integration_file(data=multiploarity_metadatum, output_dir=output_dir, filename=output_filename, indexing=False)
-            #display(multiploarity_metadatum.head())
-            return multiploarity_metadatum
-        elif len(mx_metadata_files) == 1:
-            mx_metadata_filename = mx_metadata_files[0]  # Assuming you want the first match
-            mx_metadata = pd.read_csv(mx_metadata_filename, sep='\t')
-            mx_metadata.columns = mx_metadata.columns.str.replace('ATTRIBUTE_sampletype', 'full_sample_metadata')
-            mx_metadata['filename'] = mx_metadata['filename'].str.replace('.mzML', '', regex=False)
-            mx_metadata = mx_metadata.rename(columns={mx_metadata.columns[0]: 'file'})
-            mx_metadata.insert(0, 'ix', mx_metadata.index + 1)
-            log.info(f"MX metadata loaded from {mx_metadata_filename}")
-            log.info("Writing MX metadata to file...")
-            write_integration_file(data=mx_metadata, output_dir=output_dir, filename=output_filename, indexing=False)
-            #display(mx_metadata.head())
-            return mx_metadata
-    else:
-        log.info(f"MX data file matching pattern {mx_metadata_pattern} not found.")
-        return None
-
 def get_tx_data(
     input_dir: str,
     output_dir: str,
@@ -3751,7 +3579,6 @@ def get_tx_data(
         return tx_data
     else:
         log.warning(f"TX data file matching pattern {tx_data_pattern} not found.")
-        log.warning("Have you run _get_raw_metadata() to link the TX data files?")
         return None
     
 def get_px_data(
@@ -3779,98 +3606,6 @@ def get_px_data(
     write_integration_file(data=px_data, output_dir=output_dir, filename=output_filename, indexing=False)
     return px_data
 
-
-def get_tx_metadata(
-    tx_files: pd.DataFrame,
-    output_dir: str,
-    proposal_ID: str,
-    apid: str,
-    overwrite: bool = False,
-) -> pd.DataFrame:
-    """
-    Extract TX metadata using JAMO report select.
-
-    Args:
-        tx_files (pd.DataFrame): DataFrame of TX file information.
-        output_dir (str): TX data directory.
-        proposal_ID (str): Proposal ID.
-        apid (str): Analysis project ID.
-        overwrite (bool): Overwrite existing results.
-
-    Returns:
-        pd.DataFrame: TX metadata DataFrame.
-    """
-
-    if os.path.exists(f"{output_dir}/portal_metadata.csv"):
-        log.info("TX metadata already pulled from source.")
-        tx_metadata = pd.read_csv(f"{output_dir}/portal_metadata.csv")
-        return tx_metadata
-    else:
-        log.info(f"Source file {output_dir}/portal_metadata.csv does not exist.")
-        raise ValueError("You are not currently authorized to download transcriptomics metadata from source. Please contact your JGI project manager for access.")
-
-    myfields = [
-        "metadata.proposal_id",
-        "metadata.library_name",
-        "file_name",
-        "metadata.sequencing_project_id",
-        "metadata.sequencing_project.sequencing_project_name",
-        "metadata.sequencing_project.sequencing_product_name",
-        "metadata.final_deliv_project_id",
-        "metadata.sow_segment.sample_name",
-        "metadata.sow_segment.sample_isolated_from",
-        "metadata.sow_segment.collection_isolation_site_or_growth_conditions",
-        "metadata.sow_segment.ncbi_tax_id",
-        "metadata.sow_segment.species",
-        "metadata.sow_segment.strain",
-        "metadata.physical_run.dt_sequencing_end",
-        "metadata.physical_run.instrument_type",
-        "metadata.input_read_count",
-        "metadata.filter_reads_count",
-        "metadata.filter_reads_count_pct"
-    ]
-
-    def fetch_sample_info(lib_IDs):
-
-        if len(lib_IDs) < 50:
-            lib_group = [1] * len(lib_IDs)
-        else:
-            lib_group = pd.cut(range(len(lib_IDs)), bins=round(len(lib_IDs) / 50) + 1, labels=False)
-
-        df_list = []
-        for gg in set(lib_group):
-            selected_libs = [lib_IDs[i] for i in range(len(lib_IDs)) if lib_group[i] == gg]
-            myCmd = (
-                f"module load jamo; jamo report select {','.join(myfields)} "
-                f"where metadata.fastq_type=filtered, metadata.library_name in \\({','.join(selected_libs)}\\) "
-                f"as txt 2>/dev/null | sed 's/^{proposal_ID}/!{proposal_ID}/g' | tr -d '\\n' | tr '!{proposal_ID}' '\\n{proposal_ID}'"
-            )
-            result = subprocess.run(myCmd, shell=True, capture_output=True, text=True)
-            if result.stdout:
-                df = pd.read_csv(io.StringIO(result.stdout), sep='\t', names=[field.replace('metadata.', '').replace('sow_segment.', '') for field in myfields])
-                df_list.append(df)
-
-        return pd.concat(df_list, ignore_index=True)
-
-    tx_metadata_list = []
-    for _, row in tx_files.iterrows():
-        lib_IDs = row['libIDs']
-        if isinstance(lib_IDs, str) and ',' in lib_IDs:
-            lib_IDs = lib_IDs.split(',')
-        df = fetch_sample_info(lib_IDs)
-        df = df[df['library_name'].isin(lib_IDs)]
-        df['APID'] = row['APID']
-        tx_metadata_list.append(df)
-
-    tx_metadata = pd.concat(tx_metadata_list, ignore_index=True)
-    tx_metadata['ix'] = range(1, len(tx_metadata) + 1)
-    tx_metadata = tx_metadata[['ix'] + [col for col in tx_metadata.columns if col != 'ix']]
-    tx_metadata = tx_metadata[tx_metadata['APID'].astype(str) == str(apid)]
-
-    log.info("Saving TX metadata...")
-    write_integration_file(data=tx_metadata, output_dir=output_dir, filename="portal_metadata", indexing=False)
-    #display(tx_metadata.head())
-    return tx_metadata
 
 # ====================================
 # Feature annotation functions
@@ -6066,51 +5801,6 @@ def get_cached_lookup(
 # ====================================
 # Data linking and integration functions
 # ====================================
-
-def link_metadata_with_custom_script(
-    datasets: list,
-    custom_script_path: str,
-) -> dict:
-    """
-    Use external custom script to linked metadata tables across datasets.
-
-    Args:
-        datasets (list): List of dataset objects with dataset_info attribute.
-        custom_script_path (str): Path to custom metadata linking script.
-
-    Returns:
-        dict: Dictionary mapping dataset names to linked metadata DataFrames.
-    """
-    
-    # Load and execute custom script
-    spec = importlib.util.spec_from_file_location("custom_link", custom_script_path)
-    custom_link = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(custom_link)
-
-    # Setup dataset info for external function
-    dataset_info = {
-        ds.dataset_name: {"outdir": ds.output_dir, 
-                          "apid": getattr(ds, "apid", None), 
-                          "raw": ds._raw_metadata_filename,
-                          "metab_fraction": ds.metabolite_fraction if hasattr(ds, "metabolite_fraction") else None}
-        for ds in datasets
-    }
-    
-    # Call the custom linked function
-    linked_metadata = custom_link.link_metadata_tables(dataset_info)
-    for dataset_name, linked_metadata_df in linked_metadata.items():
-        if linked_metadata_df.empty or linked_metadata_df is None:
-            raise ValueError(f"Custom linking script did not return valid linked metadata for {dataset_name}.")
-        if linked_metadata_df.shape[0] < 2:
-            raise ValueError(f"Custom linking script returned insufficient samples for {dataset_name}.")
-
-    # Save results if output directory provided
-    for ds in datasets:
-        log.info(f"Saving linked metadata for {ds.dataset_name}...")
-        write_integration_file(linked_metadata[ds.dataset_name], ds.output_dir, ds._linked_metadata_filename, indexing=True)
-
-    return linked_metadata
-
 
 def load_link_table(link_table_path: Union[str, Path]) -> pd.DataFrame:
     """Read the link_table.csv file and return it as a DataFrame.

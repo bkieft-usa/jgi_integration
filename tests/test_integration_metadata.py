@@ -141,25 +141,6 @@ def test_multichromatography_skips_missing_link_table_columns(tmp_path):
     assert linked.loc["mx_7_hilic_neg", "shared_sample"] == 10
 
 
-def test_multichromatography_metadata_loads_all_configured_folders(tmp_path):
-    for chrom, sample in (("HILIC", "hilic_sample"), ("C18", "c18_sample")):
-        chrom_dir = tmp_path / chrom
-        chrom_dir.mkdir()
-        pd.DataFrame({
-            "filename": [f"{sample}.mzML"],
-            "ATTRIBUTE_sampletype": ["sample"],
-        }).to_csv(chrom_dir / "study_metadata.tab", sep="\t", index=False)
-
-    metadata = hlp.load_mx_metadata(
-        input_dir=str(tmp_path),
-        chromatography=["HILIC", "C18"],
-        output_dir="",
-    )
-
-    assert set(metadata["file"]) == {"hilic_sample", "c18_sample"}
-    assert metadata["full_sample_metadata"].tolist() == ["sample", "sample"]
-
-
 def test_multichromatography_annotation_ids_include_chromatography_and_polarity(
     tmp_path, monkeypatch
 ):

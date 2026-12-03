@@ -811,23 +811,6 @@ class MX(Dataset):
         log.info(f"Created table: {self._raw_data_filename}")
         log.info("Created attribute: raw_data")
 
-    def _get_raw_metadata(self, overwrite: bool = False) -> None:
-        log.info("Getting Raw Metadata (MX)")
-        if self.check_and_load_attribute('raw_metadata', self._raw_metadata_filename, self.overwrite):
-            log.info(f"\t{self.dataset_name} metadata file with {self.raw_metadata.shape[0]} samples and {self.raw_metadata.shape[1]} metadata fields.")
-            return
-
-        result = hlp.load_mx_metadata(
-            input_dir=self.dataset_raw_dir,
-            chromatography=self.chromatography,
-            output_filename=self._raw_metadata_filename,
-            output_dir=self.output_dir,
-        )
-        self.raw_metadata = result
-        log.info(f"\tCreated raw metadata for MX with {self.raw_metadata.shape[0]} samples and {self.raw_metadata.shape[1]} metadata fields.")
-        log.info(f"Created table: {self._raw_metadata_filename}")
-        log.info("Created attribute: raw_metadata")
-
     def _generate_annotation_table(self, overwrite: bool = False) -> None:
         """Generate metabolite ID to annotation mapping table for metabolomics data."""
         log.info("Generating Metabolite Annotation Mapping")
@@ -858,7 +841,6 @@ class TX(Dataset):
     def __init__(self, project: Project, overwrite: bool = False):
         super().__init__("tx", project, overwrite)
         self.index = 1 # Currently only index 1 supported, not configurable
-        self.apid = None
         self.datatype = "counts" # Currently only counts supported, not configurable
         self.gff_quant_id = self.dataset_config.get('gff_quant_id', None)
         self.gff_annot_id = self.dataset_config.get('gff_annot_id', None)
@@ -981,24 +963,6 @@ class TX(Dataset):
         log.info(f"Created table: {self._raw_data_filename}")
         log.info("Created attribute: raw_data")
 
-    def _get_raw_metadata(self, overwrite: bool = False) -> None:
-        log.info("Getting Raw Metadata (TX)")
-        if self.check_and_load_attribute('raw_metadata', self._raw_metadata_filename, self.overwrite):
-            self.apid = self.raw_metadata['APID'].iloc[0] if 'APID' in self.raw_metadata.columns else None
-            log.info(f"\t{self.dataset_name} metadata file with {self.raw_metadata.shape[0]} samples and {self.raw_metadata.shape[1]} metadata fields.")
-            return
-
-        result = hlp.load_raw_metadata(
-            input_dir=self.dataset_raw_dir,
-            output_dir=self.output_dir,
-            output_filename=self._raw_metadata_filename,
-        )
-        self.apid = result['APID'].iloc[0] if 'APID' in result.columns else None
-        self.raw_metadata = result
-        log.info(f"\tCreated raw metadata for TX with {self.raw_metadata.shape[0]} samples and {self.raw_metadata.shape[1]} metadata fields.")
-        log.info(f"Created table: {self._raw_metadata_filename}")
-        log.info("Created attribute: raw_metadata")
-
     def _generate_annotation_table(self, overwrite: bool = False) -> None:
         """Generate gene annotation table for transcriptomics data."""
         log.info("Generating Gene Annotation Table")
@@ -1032,7 +996,6 @@ class PX(Dataset):
     """Proteomics (peak-height) dataset; same layout as MX data and same annotation files/formats as TX."""
     def __init__(self, project: Project, overwrite: bool = False):
         super().__init__("px", project, overwrite)
-        self.apid = None
         self.datatype = "peak-height"
         self.gff_quant_id = self.dataset_config.get('gff_quant_id', None)
         self.gff_annot_id = self.dataset_config.get('gff_annot_id', None)
@@ -1149,18 +1112,6 @@ class PX(Dataset):
         log.info(f"\tCreated raw data for PX with {self.raw_data.shape[1]} columns and {self.raw_data.shape[0]} features.")
         log.info(f"Created table: {self._raw_data_filename}")
         log.info("Created attribute: raw_data")
-
-    def _get_raw_metadata(self, overwrite: bool = False) -> None:
-        log.info("Getting Raw Metadata (PX)")
-        if self.check_and_load_attribute('raw_metadata', self._raw_metadata_filename, self.overwrite):
-            return
-        self.raw_metadata = hlp.load_raw_metadata(
-            input_dir=self.dataset_raw_dir,
-            output_dir=self.output_dir,
-            output_filename=self._raw_metadata_filename,
-        )
-        log.info(f"Created table: {self._raw_metadata_filename}")
-        log.info("Created attribute: raw_metadata")
 
     def _generate_annotation_table(self, overwrite: bool = False) -> None:
         """Generate protein annotation table using the TX annotation files and formats."""
