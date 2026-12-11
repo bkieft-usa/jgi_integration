@@ -5,9 +5,9 @@ datasets:
     gff_quant_id: locus_tag      # GFF9 attribute that matches the first column of counts.csv (e.g. locus_tag, ID, Name)
     gff_annot_id: locus_tag      # GFF9 attribute that matches the first column of the annotation files (can be the same as gff_quant_id)
     gff_feature_type: CDS        # Optional: only keep GFF3 rows whose 3rd column matches this string (e.g. CDS, gene, mRNA). Leave blank to keep all rows.
-    annotation_columns:          # Required: exact column headers in the TX annotation table files
+    annotation_columns:          # Exact column headers in the TX annotation table files (EC and KO link genes to the KEGG and ModelSEED layers)
       ec_number_col: EC          # Column header containing EC numbers (e.g. EC, ECnum, ec_number)
-      kegg_id_col: KEGG_ko       # Column header containing KEGG IDs / KO accessions (e.g. KEGG_ko, KO, ko_acc)
+      kegg_id_col: KEGG_ko       # Optional: column header containing KEGG KO accessions (K#####; e.g. KEGG_ko, KO, ko_acc). Leave empty when the files have no KO column (e.g. Phycocosm: EC only); not KOG IDs
       ec_delimiter: ","          # Delimiter used to split multiple EC numbers within a single cell
       kegg_id_delimiter: ","     # Delimiter used to split multiple KEGG IDs within a single cell
     normalization_parameters:
@@ -15,50 +15,48 @@ datasets:
         presence_min_percent: 20 # keep features with raw value > 0 in at least this % of samples
         magnitude_min_mean: 10   # keep features whose mean raw value across all samples is > this value
       normalization_method: auto # auto (tx: median_of_ratios) | median_of_ratios | pqn | median | tic | none; raw input only
-      transformation_method: auto # auto (tx: vst) | vst | log2; raw input only
-                                 #   vst:  arcsinh(sqrt(x)) / ln(2) — variance-stabilising transform; stabilises
-                                 #         mean-variance dependence across the full count range (recommended for tx)
-                                 #   log2: log2(x + pseudocount) — classic log transform
-      pseudocount: 1             # added before transform: vst uses max(pseudocount-1, 0) as a count offset;
-                                 # log2 uses log2(x + pseudocount)
-      recenter_samples: false    # prenormalized input only: align per-sample medians on the log scale
-      devariancing:              # log-scale variance filter (also applies to prenormalized input)
-        method: percent          # percent | none
+                                 # raw counts become voom log2-CPM: log2((count + 0.5) / (N + 1) * 1e6), where the effective
+                                 # library size N = size factor x geometric-mean library size (tic: N = library size; none: constant N)
+      recenter_samples: false    # prenormalized input only (error for raw): align per-sample medians of detected values on the log scale
+      outlier_filter:            # drop features whose replicates disagree: one replicate departs from its replicate group (link-table group)
+        method: grubbs           # grubbs | none. Features that pass are integrated and tested; noisy-but-consistent features are kept
         params:
-          value: 25              # bottom N% of features removed
-          mean_adjusted: true    # rank variance relative to features of similar mean level
-      replicate_handling:        # within-group reliability filter on the log scale
-        method: sd               # sd | none
-        params:
-          sd_threshold: 1.0      # log2-scale within-group standard deviation considered unreliable
-          majority_fraction: 0.5 # drop a feature when unreliable in more than this fraction of evaluable groups
-          min_replicates: 2      # a group is evaluated only if the feature is detected in at least this many replicates
+          alpha: 0.01            # drop a feature when the test for one outlying replicate is significant at this level
 
   mx:
     dataset_dir: metabolomics # Do not change
+    method: standard             # standard (JGI MZmine peak heights + GNPS2 FBMN) | everything_bagel (GNPS2 Everything Bagel peak areas); also the folder under raw_data/metabolomics/
     chromatography: [HILIC, C18] # One folder name or a list of folder names
     polarity: [POS, NEG]          # POS, NEG, or a list of both
-    input_state: raw             # raw (peak heights) | prenormalized
+    input_state: raw             # raw (peak heights or areas) | prenormalized
     annotation_columns:          # Required: exact column header in the MX annotation/library-results file
-      inchikey_col: InChIKey     # Column header containing InChIKey values (e.g. InChIKey, InChiKey, inchikey)
+      inchikey_col: InChIKey     # Column header containing InChIKey values (e.g. InChIKey, InChiKey, inchikey); InChIKey for everything_bagel
+    blank_filter:                # everything_bagel only (standard tables arrive filtered by JGI): the JGI extraction-control filter
+      enabled: true              # false: keep every monoisotopic feature
+      blank_pattern: ExCtrl      # sample columns whose name contains this text are extraction controls
+      min_fold: 3                # keep a feature when its max sample value > min_fold x its max extraction-control value; null skips
+      rt_window:                 # minutes, per chromatography folder; features outside are dropped; null skips all windows
+        HILIC: [0.8, 17.5]
+        C18: [0.5, 10]
+    library_filter:              # GNPS library hits used for annotation (others are ignored)
+      enabled: true              # false: use every library hit as an identification (no thresholds)
+      min_cosine: 0.7            # minimum MQScore (modified cosine spectral similarity); null skips this threshold
+      min_shared_peaks: 6        # minimum number of matched fragment peaks (SharedPeaks); null skips this threshold
+    compound_matching:           # which library hit places a feature in KEGG and ModelSEED
+      fallback_margin: 0.1       # best hit's structure in neither database: use the highest-ranked hit within this MQScore margin that is in one; 0 = best hit only
     normalization_parameters:
       filtering:
         presence_min_percent: 20
         magnitude_min_mean: 1000
       normalization_method: auto # auto (mx: pqn, per chromatography/polarity) | pqn | median | tic | median_of_ratios | none
-      transformation_method: auto # auto (mx: log2) | log2; vst is not applicable to peak heights
+      imputation:                # non-detects (zeros, after normalization): set to a fraction of the lowest detected value of their table (each chromatography/polarity), then log2
+        method: min_fraction     # the only method; one floor per table, no randomness
+        fraction:                # blank = 2/3 (default); a number in (0, 1]
       recenter_samples: false
-      devariancing:
-        method: percent
+      outlier_filter:
+        method: grubbs
         params:
-          value: 25
-          mean_adjusted: true
-      replicate_handling:
-        method: sd
-        params:
-          sd_threshold: 1.0
-          majority_fraction: 0.5
-          min_replicates: 2
+          alpha: 0.01
 
   px:                            # optional proteomics dataset; uses the same annotation files/formats as tx
     dataset_dir: proteomics      # Do not change
@@ -68,7 +66,7 @@ datasets:
     gff_feature_type: CDS        # Optional: only keep GFF3 rows whose 3rd column matches this string (e.g. CDS, gene, mRNA). Leave blank to keep all rows.
     annotation_columns:          # Required: exact column headers in the PX annotation table files (same format as tx)
       ec_number_col: EC          # Column header containing EC numbers (e.g. EC, ECnum, ec_number)
-      kegg_id_col: KEGG_ko       # Column header containing KEGG IDs / KO accessions (e.g. KEGG_ko, KO, ko_acc)
+      kegg_id_col: KEGG_ko       # Optional: column header containing KEGG KO accessions (K#####; e.g. KEGG_ko, KO, ko_acc). Leave empty when the files have no KO column (e.g. Phycocosm: EC only); not KOG IDs
       ec_delimiter: ","          # Delimiter used to split multiple EC numbers within a single cell
       kegg_id_delimiter: ","     # Delimiter used to split multiple KEGG IDs within a single cell
     normalization_parameters:
@@ -76,16 +74,11 @@ datasets:
         presence_min_percent: 20
         magnitude_min_mean: 1000
       normalization_method: auto # auto (px: pqn) | pqn | median | tic | median_of_ratios | none
-      transformation_method: auto # auto (px: log2) | log2; vst is not applicable to peak heights
+      imputation:                # non-detects (zeros, after normalization): set to a fraction of the lowest detected value of their table (each chromatography/polarity), then log2
+        method: min_fraction     # the only method; one floor per table, no randomness
+        fraction:                # blank = 2/3 (default); a number in (0, 1]
       recenter_samples: false
-      devariancing:
-        method: percent
+      outlier_filter:
+        method: grubbs
         params:
-          value: 25
-          mean_adjusted: true
-      replicate_handling:
-        method: sd
-        params:
-          sd_threshold: 1.0
-          majority_fraction: 0.5
-          min_replicates: 2
+          alpha: 0.01

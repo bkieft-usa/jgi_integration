@@ -1,8 +1,13 @@
 user_settings:
   project_name: Bartley_511319_Rice
-  variable_list:   # optional; omit to use every metadata column in the link table (incl. group)
-    - timepoint
-    - group
+  design:          # optional; experimental design for every test in the explorer
+    factors: [genotype, timepoint]          # link-table columns tested as fixed effects
+    continuous: []                          # numeric factors to model as slopes (default: categories)
+    interactions: [[genotype, timepoint]]   # pairs of factors whose effects may depend on each other
+    block: [genotype, replicate]            # repeated measures: samples of one unit (plant, culture) share these values
+    reference: {genotype: wildtype}         # optional: effects are level minus reference (default: first level in sorted order)
+    contrasts:                              # optional named comparisons (estimated marginal means)
+      drought_effect_late: "genotype[mutant] - genotype[wildtype] | timepoint=T3"
 
 project:
   dataset_list:

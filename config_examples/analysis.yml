@@ -1,37 +1,42 @@
 analysis:
 
-  replicate_pairing: paired   # paired: replicates are matched across data types (columns = samples, per-sample z-scores)
-                              # unpaired: replicates are independent (columns = conditions, z-scored group medians on the log scale)
+  replicate_pairing: paired   # paired: replicates are matched across data types (columns = samples, each feature z-scored across samples)
+                              # unpaired: replicates are independent (columns = conditions, each feature z-scored across group medians; needs >= 4 conditions, >= 8 recommended)
 
   feature_grouping:
     method: hierarchical_clustering  # network_modules | hierarchical_clustering | hdbscan | nmf | leiden_knn | wgcna
     params:
 
+      ###   shared
+      seed: 0                     # random seed for Louvain/Leiden (network_modules, leiden_knn), pynndescent and NMF restarts
+
       ###   network_modules         # Pearson/Spearman correlation → graph → Louvain/Leiden community detection.
       corr_method: pearson        # pearson | spearman
       corr_cutoff: 0.9            # minimum |correlation| to draw an edge
-      keep_negative: false        # include anti-correlated edges
+      keep_negative: false        # include anti-correlated edges (Louvain/Leiden then use |r| as the edge weight)
       block_size: 500             # features per block for block-wise correlation
       cores: -1                   # parallel workers (-1 = all available)
-      corr_mode: bipartite        # bipartite | full
+      corr_mode: full             # full: edges within and between data types | bipartite: only between data types
       submodule_mode: louvain     # louvain | leiden
+      resolution: 1.0             # Louvain/Leiden resolution (>1 = more, smaller modules)
+      max_module_size: 400        # modules larger than this are re-clustered (null = no limit)
       network_layout: spring      # spring | kamada_kawai | circular
       show_network_plot: false    # set true to render interactive network inline in notebook
 
       ###   hierarchical_clustering # scipy agglomerative clustering on feature vectors.
       distance_metric: correlation  # correlation | braycurtis | jaccard | euclidean (any scipy pdist metric)
-      linkage_method: weighted          # single | complete | average | ward | weighted (any scipy linkage method)
-      height_cutoff: 0.5            # dendrogram height at which to cut clusters (0–1)
+      linkage_method: weighted      # single | complete | average | weighted (any metric); ward | centroid | median (euclidean only)
+      height_cutoff: 0.5            # dendrogram height at which to cut, in distance units (correlation distance 1 − r: 0–2)
 
       ###   hdbscan                   # HDBSCAN density-based clustering (no k required).
       metric: euclidean           # euclidean | correlation (precomputed)
       min_cluster_size: 5           # minimum samples in a cluster (larger = more conservative)
       min_samples: 3                # minimum samples in a neighborhood (larger = more conservative)
 
-      ###   nmf                       # Non-negative Matrix Factorization; k chosen automatically via reconstruction-error elbow.
-      k_min: 33                      # minimum number of components to evaluate
-      k_max: 500                     # maximum number of components to evaluate
-      n_runs: 3                     # random restarts per k for stability
+      ###   nmf                       # NMF on row-wise min–max scaled data; k chosen at the reconstruction-error elbow.
+      k_min: 2                      # minimum number of components to evaluate (≥ 2 and < number of columns)
+      k_max: 30                     # maximum number of components to evaluate (capped at number of columns − 1)
+      n_runs: 3                     # random restarts per k (seeded from seed)
       max_iter: 500                 # NMF iterations per run
 
       ###   leiden_knn                # Leiden community detection on an approximate k-NN graph
@@ -47,33 +52,47 @@ analysis:
       signed: true                  # true = signed adjacency (preserves correlation direction)
       min_module_size: 25           # minimum features per module
       merge_cut_height: 0.25        # merge modules with ME correlation > 1 − this value
-      deep_split: 2                 # 0–4; higher = more, smaller modules
+      deep_split: 2                 # 0–4; picks the height of a single static tree cut: higher = lower cut, more, smaller modules
 
   feature_selection:
     method: variance         # variance | feature_list
     params:
 
+      max_features: 12000    # feature budget passed to the grouping step (shared across datasets; also caps feature_list)
+
       ### variance
-      top_n: 12000            # number of top-variance features to keep
-      max_features: 12000    # hard cap on features passed to grouping step (shared across datasets)
       block_scale: true      # weight each dataset block so all data types carry equal total variance
 
       ### feature_list
       feature_list_file:
 
+  latent_factors:
+    # Shared latent factors across data types (MOFA+), fitted to the features selected for grouping, one
+    # view per data type, on the log scale with non-detected values left missing. Label-free; the explorer
+    # relates each factor to the design and tests which annotation terms load on it. Paired runs only.
+    enabled: true
+    n_factors: 15                 # starting number of factors; factors explaining too little are pruned
+    max_features_per_view: 5000   # most variable selected features per data type (balances the data types)
+    drop_r2: 0.01                 # prune a factor that explains less than this fraction in every data type
+    shared_min_r2: 0.02           # "shared" factor: explains at least this fraction in two or more data types
+    n_restarts: 5                 # independent fits; the best ELBO is kept and stability is reported
+    convergence: medium           # fast | medium | slow
+    seed: 0
+
   pathway_enrichment:
-    # Runs for EVERY annotation type in the feature annotation table (KEGG pathway/module/reaction,
-    # ModelSEED pathway, KO, COG, EC, BRITE, compound classes...); results go to enrichment/<type>/.
-    background: annotated             # annotated (recommended: grouped features with >=1 annotation of the type) | all
-    exclude_global_maps: true        # drop KEGG global/overview maps (map011xx/map012xx, e.g. map01100) from the test (kegg_pathway only)
-    bipartite_only: true              # cross-omic types only: keep pathways and groups with features from every data type
-    min_features_per_pathway: 2       # drop pathways with fewer than this many features before testing
-    min_features_per_group: 2         # drop groups with fewer than this many features before testing
-    alpha: 0.05                       # FDR significance threshold for enrichment test
-    top_n: 75                         # number of pathways to DISPLAY in each heatmap (does not affect the stats test)
-    rank_by: feature_count            # feature_count | summed_significance | mean_abs_value
-    trend_sort_by: timepoint          # metadata column to order the trend track's columns by
-    trend_collapse_by: timepoint      # metadata column to POOL samples by in the trend track (null = one column per sample)
-    trend_agg: median                 # mean | median -- pools replicates' summed abundances per category (track = share of total per category)
-    # selected_pathways:              # optional {annotation_type: [term IDs]} to fix the heatmap columns
-    #   kegg_module: [M00001, M00002]
+    # Which terms the explorer tests. Applies to the enrichment of every annotation type in every
+    # data-driven group (data-type-stratified hypergeometric, one feature per compound) and to the set
+    # tests of terms. Computed when the explorer bundle is built.
+    exclude_global_maps: true         # drop the KEGG global and overview maps (map011xx/map012xx); other databases are unaffected
+    min_features_per_pathway: 2       # drop terms with fewer than this many grouped features before testing
+    min_features_per_group: 2         # do not test groups with fewer than this many features (one per compound)
+    max_term_fraction: 0.25           # drop terms holding more than this share of the annotated features (root-like terms); null keeps all
+
+  annotation:
+    # Applied when the feature annotation table is built (before grouping and the explorer's tests).
+    go_propagation: true              # add every GO ancestor (is_a, part_of) to each gene's GO terms; namespace roots never added
+    exclude_kegg_categories:          # KEGG BRITE br08901 top-level categories whose pathway maps are removed ([] keeps all)
+      - Human Diseases
+      - Organismal Systems
+      - Drug Development
+    require_genome_support: true      # keep a KEGG pathway/module/reaction only if >=1 tx/px gene (all annotated genes) links to it
