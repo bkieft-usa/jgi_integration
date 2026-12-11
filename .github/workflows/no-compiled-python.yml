@@ -1,0 +1,24 @@
+# Refuse compiled Python (__pycache__/, *.pyc) in the repository. .gitignore keeps it out of ordinary
+# commits; this catches files added with `git add -f` or committed before the ignore rule existed.
+name: No compiled Python
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fail if __pycache__ or .pyc files are tracked
+        run: |
+          found=$(git ls-files | grep -E '(^|/)__pycache__/|\.py[cod]$' || true)
+          if [ -n "$found" ]; then
+            echo "$found"
+            echo "::error::Compiled Python files are committed. Remove them with: git rm -r --cached <path>"
+            exit 1
+          fi
