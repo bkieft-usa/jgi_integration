@@ -4,19 +4,19 @@ Before starting, stage the raw data and metadata link table using the directory 
 
 ## **Overview**
 
-The general stages of the workflow are:
+The workflow's stages, in order (the same in the notebook and in `jgi-integrate run`):
 
-*   Loading and normalizing multi-omics datasets (e.g., transcriptomics and metabolomics)
+*   `link`, `filter`, `normalize`, `outlier_filter`, `scale`: load each data type (e.g. transcriptomics and metabolomics), match its samples to the link table, filter rare features, normalize to log2, remove features whose replicates disagree, and scale. The features that remain are integrated and tested; no filter depends on the differences between sample groups.
 
-*   Integrating data (quantitative values) and metadata (sample info) between datasets
+*   `integrate`, `select_features`: combine the data types into one matrix and select the most variable features for grouping.
 
-*   Selecting features for analysis via statistical tests
+*   `annotate`: attach every knowledge-driven annotation (KEGG and ModelSEED layers shared by genes and metabolites, GO, KO, EC, COG, compound classes, ...).
 
-*   Building and visualizing a correlation network of integrated features
+*   `group_features`: data-driven groups of features that co-vary across samples.
 
-*   Running multi-omics factor analysis
+*   `latent_factors`: shared latent factors across data types (MOFA+; paired runs).
 
-*   Saving your configuration and notebook files to create persistent copies of the workflow run
+*   `build_explorer`: every statistical test (design effects, set tests, enrichment of terms in groups) and the interactive explorer's data. The run's configuration and a run record are saved with it.
 
 _Note:_ This tutorial assumes you’ve already completed all stages of the workflow and environment setup detailed in _setup.md._
 

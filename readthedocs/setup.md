@@ -35,17 +35,25 @@ project_data/
 │   └── raw_data/
 │       ├── transcriptomics/          # dataset_dir for datasets.tx
 │       │   ├── counts.csv
-│       │   ├── genes.gff3             # recommended/needed for ID mapping
+│       │   ├── genes.gff3             # one *.gff3: ID mapping and genome context
 │       │   └── *_annotation_table.tsv # organism-specific; see below
 │       └── metabolomics/              # dataset_dir for datasets.mx
-│           └── <chromatography>/      # e.g. HILIC, C18
-│               ├── *peak-height*.csv
-│               └── <library-folder>/
-│                   └── *library-results.tsv
+│           ├── standard/              # datasets.mx.method: standard
+│           │   └── <chromatography>/  # e.g. HILIC, C18
+│           │       ├── *_<positive|negative>_peak-height-filtered-3x-exctrl.csv
+│           │       ├── *_<positive|negative>_gnps2-fbmn-library-results.tsv
+│           │       └── *_<positive|negative>_filtered_pairs.tsv     # optional
+│           └── everything_bagel/      # datasets.mx.method: everything_bagel
+│               └── <chromatography>/
+│                   └── <POS|NEG>/
+│                       ├── aligned_features.csv
+│                       ├── merged_feature_library_search_results.tsv
+│                       ├── filtered_pairs.tsv                       # optional
+│                       └── formula_consensus.tsv                    # optional
 └── output_data/                       # created/filled by workflow
 ```
 
-The names `transcriptomics` and `metabolomics` are the defaults in the example data-processing config, not fixed API names. If you change either `dataset_dir`, use that exact folder name beneath `raw_data`. Each chromatography folder name must match an entry in `datasets.mx.chromatography`.
+The names `transcriptomics` and `metabolomics` are the defaults in the example data-processing config, not fixed API names. If you change either `dataset_dir`, use that exact folder name beneath `raw_data`. The folder below `metabolomics/` is the configured `datasets.mx.method`, and each chromatography folder name must match an entry in `datasets.mx.chromatography`.
 
 Sample metadata comes only from the link table (see [Metadata Link Table](#metadata-link-table)); no per-dataset metadata files are needed. Other files in the raw-data folders, such as JGI `*_metadata.tab` or `raw_metadata.csv` files, are ignored.
 
@@ -55,34 +63,91 @@ The current workflow reads `raw_data/<tx dataset_dir>/counts.csv` as a comma-sep
 
 ### **Transcript Annotation Files by Origin**
 
-All annotation tables are tab-separated (`.tsv`) and must be placed directly in the transcriptomics raw-data directory. At least one supported annotation table and a matching GFF3 file are required. The first column header in every annotation table must exactly match the first column header in `counts.csv`; its values must use the same identifiers. Set `datasets.tx.gff_quant_id` (and `gff_annot_id`) in `config/data_processing.yml` to the GFF3 attribute holding those identifiers.
+All annotation tables are tab-separated (`.tsv`) and must be placed directly in the transcriptomics raw-data directory. At least one supported annotation table is required. The first column header in every annotation table must exactly match the first column header in `counts.csv`; its values must use the same identifiers. Set `datasets.tx.gff_quant_id` (and `gff_annot_id`) in `config/data_processing.yml` to the GFF3 attribute holding those identifiers.
 
 Set `datasets.tx.gff_feature_type` to the GFF3 record type (third column) that carries that attribute, so each feature is read once: usually `CDS` for bacteria, `gene` for algae, and `mRNA` for plants. Metagenome annotation processing is not implemented.
 
 | Origin / typical `gff_feature_type` | Supported annotation files and required source columns | GFF3 mapping |
 |---|---|---|
-| Bacteria / `CDS` | Filenames containing `cog_annotation_table`: the counts identifier, `cog_id`, `cog_name`; `ipr_annotation_table`: the counts identifier, `iprid`, `iprdesc`, `go_info`; `kegg_annotation_table`: the counts identifier, `ko_id`, `ko_name`; `pfam_annotation_table`: the counts identifier, `pfam_id`, `pfam_name`; `tigrfam_annotation_table`: the counts identifier, `tigrfam_id`, `tigrfam_name`. | The selected identifier attribute must be on GFF3 `CDS` records; `product` is used as the display name. |
-| Algal / `gene` | `go_annotation_table`: the counts identifier, `gotermId`, `goName`, `gotermType`, `goAcc`; `ipr_annotation_table`: the counts identifier, `iprId`, `iprDesc`; `kegg_annotation_table`: the counts identifier, `ecNum`, `definition`; `kog_annotation_table`: the counts identifier, `kogid`, `kogdefline`. | The selected identifier attribute must be on GFF3 `gene` records; `product_name` is used as the display name. |
-| Plant / `mRNA` | `kegg_annotation_table.tsv` with the counts identifier as its first column; optional annotation columns include `Pfam`, `Panther`, `KOG`, `KEGG/ec`, `KO`, `GO`, `Best-hit-arabi-name`, `arabi-symbol`, and `arabi-defline`. | The selected identifier attribute must be on GFF3 `mRNA` records; `Name` is used as the display name. |
+| Bacteria / `CDS` | Filenames containing `cog_annotation_table`: the counts identifier, `cog_id`, `cog_name`; `ipr_annotation_table`: the counts identifier, `iprid`, `iprdesc`, `go_info`; `kegg_annotation_table`: the counts identifier, `ko_id`, `ko_name`; `pfam_annotation_table`: the counts identifier, `pfam_id`, `pfam_name`; `tigrfam_annotation_table`: the counts identifier, `tigrfam_id`, `tigrfam_name`. | The selected identifier attribute must be on GFF3 `CDS` records; the GFF3 `product` is the fallback gene name. |
+| Algal / `gene` | `go_annotation_table`: the counts identifier, `gotermId`, `goName`, `gotermType`, `goAcc`; `ipr_annotation_table`: the counts identifier, `iprId`, `iprDesc`; `kegg_annotation_table`: the counts identifier, `ecNum`, `definition`; `kog_annotation_table`: the counts identifier, `kogid`, `kogdefline`. | The selected identifier attribute must be on GFF3 `gene` records; the GFF3 `product_name` is the fallback gene name. |
+| Plant / `mRNA` | `kegg_annotation_table.tsv` with the counts identifier as its first column; optional annotation columns include `Pfam`, `Panther`, `KOG`, `KEGG/ec`, `KO`, `GO`, `Best-hit-arabi-name`, `arabi-symbol`, and `arabi-defline`. | The selected identifier attribute must be on GFF3 `mRNA` records; the annotation table's `arabi-defline` usually names the gene. |
 
 Keep the remaining organism-specific source headers shown above. Do not retain a leading `#` on the identifier header unless the `counts.csv` first-column header and the GFF3 attribute use that exact name. The annotation pipeline validates that annotation transcript IDs overlap the IDs in the counts table; mismatched identifiers can stop dataset creation.
 
+### **GFF3 File**
+
+Place one `*.gff3` file (any name) in the raw-data folder; several `*.gff3` files stop the run. The workflow reads only its rows of type `gff_feature_type` and uses them for two things:
+
+- **ID mapping.** When the annotation tables use a different identifier than `counts.csv` (`gff_annot_id` differs from `gff_quant_id`), each GFF3 row carrying both attributes links the two. Annotation rows of one counts identifier (for example the isoforms of a plant gene, `pacid` → `Parent`) are merged, their distinct values joined with `;;`. The GFF3 file is required in this case.
+- **Genome context.** The start, end, sequence and strand of each counts identifier (the smallest start and largest end of its rows, so isoforms and exons merge into one gene) are written to `gene_coordinates.csv`. The explorer uses them to show a gene's neighbours on the genome (`genomic_window` genes on each side, default 10).
+
+A gene's name is the first name the annotation tables give it (in order: `KOfam`, `COG24_FUNCTION`, `product`, `description`, `kogdefline`, `definition`, `ko_name`, `cog_name`, `tigrfam_name`, `arabi-defline`, `pfam_name`, `iprDesc`, matched in any case), otherwise the GFF3 `product` or `product_name` attribute, otherwise its identifier. Placeholder products such as "hypothetical protein" or "uncharacterized protein" count as no name.
+
+Without a GFF3 file the identifiers must already match, and there is no genome context; the run logs a warning.
+
 ## **Metabolomics Input**
 
-The current MX dataset uses untargeted peak-height data. It searches under `raw_data/<mx dataset_dir>/<chromatography>/` for CSV result files. Configure `chromatography` as one folder name or a list, and `polarity` as `POS`, `NEG`, or a list such as `[POS, NEG]`. Filenames must end in `_<positive|negative>_peak-height-filtered-3x-exctrl.csv`.
+The MX dataset reads untargeted LC-MS/MS results produced by one of two methods, chosen with `datasets.mx.method`. Each method's files sit in their own folder, `raw_data/<mx dataset_dir>/<method>/`, so a project can hold both and switch between them by changing the config. Configure `chromatography` as one folder name or a list, and `polarity` as `POS`, `NEG`, or a list such as `[POS, NEG]`.
+
+When multiple chromatography/polarity combinations are configured, feature IDs are suffixed with chromatography and polarity (for example, `mx_123_hilic_neg`), and normalization is performed separately for each combination. Without a matching library hit, a metabolite is retained but its compound annotation fields are unassigned.
+
+### **Standard (JGI untargeted: MZmine peak heights, GNPS2 FBMN)**
+
+`method: standard` (the default) reads the JGI deliverables under `raw_data/metabolomics/standard/<chromatography>/`. Quantification filenames must end in `_<positive|negative>_peak-height-filtered-3x-exctrl.csv`; other files in the folder (unfiltered `*_peak-height.csv`, `*_metadata.tab`, filtering summaries) are ignored.
 
 ```text
-raw_data/metabolomics/HILIC/
+raw_data/metabolomics/standard/HILIC/
 ├── study_positive_peak-height-filtered-3x-exctrl.csv
 ├── study_negative_peak-height-filtered-3x-exctrl.csv
-└── library-results/
-   ├── positive_library-results.tsv
-   └── negative_library-results.tsv
+├── study_positive_gnps2-fbmn-library-results.tsv
+└── study_negative_gnps2-fbmn-library-results.tsv
 ```
 
-The result CSV should be the vendor/JGI peak-height table: its first column is the compound/scan identifier, with one numeric column per sample. Keep the `row m/z` and `row retention time` columns if present; the loader removes them. Sample headers should identify the corresponding `.mzML` files; the loader removes the `.mzML` suffix and ` Peak height` text before matching them to the link table. When multiple chromatography/polarity combinations are configured, feature IDs are suffixed with chromatography and polarity (for example, `mx_123_hilic_neg`), and normalization is performed separately for each combination.
+The result CSV is the JGI peak-height table, already filtered by JGI against the extraction controls and to the chromatography's retention-time window. Its first column is the compound/scan identifier, followed by `row m/z`, `row retention time` and one numeric column per sample. The loader removes the m/z and RT columns, and removes the `.mzML` suffix and ` Peak height` text from sample headers before matching them to the link table.
 
-FBMN compound annotations are optional and are read from `*/*library-results.tsv` under the MX raw-data directory. The table must include `#Scan#` for matching IDs; fields such as `Compound_Name`, `INCHI`, `InChiKey`, `molecular_formula`, and class fields supply annotations. Without a matching library-results row, the metabolite is retained but its compound annotation fields are unassigned.
+FBMN compound annotations are optional and are read from `*library-results.tsv` files anywhere below the chromatography folder; the polarity is taken from `positive`/`negative` in the path. The table must include `#Scan#` for matching IDs; fields such as `Compound_Name`, `INCHI`, `InChIKey`, `molecular_formula`, and class fields supply annotations.
+
+The molecular network of the FBMN task is optional. Download `nf_output/networking/filtered_pairs.tsv` from the task and save it below the chromatography folder as `<anything>_<positive|negative>_filtered_pairs.tsv`, one per polarity; several matching files stop the run. See [Molecular network and predicted formulas](#molecular-network-and-predicted-formulas).
+
+### **Everything Bagel (GNPS2, peak areas)**
+
+`method: everything_bagel` reads results of the GNPS2 Everything Bagel workflow. Up to four files of a GNPS2 task are used; download them into one folder per chromatography and polarity:
+
+```text
+raw_data/metabolomics/everything_bagel/C18/NEG/
+├── aligned_features.csv                       # task: nf_output/feature_finding/feature_finding_results/
+├── merged_feature_library_search_results.tsv  # task: nf_output/feature_library_search/
+├── filtered_pairs.tsv                         # optional; task: nf_output/networking/
+└── formula_consensus.tsv                      # optional; task: nf_output/formula_prediction/
+```
+
+Each file may keep the task-ID prefix that GNPS2 adds to downloaded files (`d1c73a8e…-aligned_features.csv`). A folder holding two copies of one file stops the run. The polarity folder is `POS` or `NEG`. A table whose adducts (for example `[M-H]1-`) carry the other charge stops the run, so a file placed in the wrong polarity folder is caught.
+
+`aligned_features.csv` holds every feature Everything Bagel found, with peak areas (` Peak area` columns) for every run, extraction controls included. The loader keeps only monoisotopic features (`isotope` = `M+0`; the standard tables contain no isotope features either) and then applies `datasets.mx.blank_filter`, the same filter JGI applies to the standard tables. A feature is kept when it elutes inside the chromatography's retention-time window (defaults: HILIC 0.8–17.5 min, C18 0.5–10 min), and its highest sample value is more than 3 × its highest extraction-control value (columns containing `ExCtrl`). The log reports the feature count after each step. Sample headers lose `.mzML` and ` Peak area` before link-table matching, as above.
+
+`merged_feature_library_search_results.tsv` holds the exact library matches of each feature (`query_scan` = feature `row ID`). Its columns are mapped to the FBMN ones, so filtering and compound matching work as for the standard method:
+
+| Everything Bagel | FBMN equivalent |
+|---|---|
+| `query_scan` | `#Scan#` |
+| `cosine` | `MQScore` |
+| `matched_peaks` | `SharedPeaks` |
+| `INCHIAUX` | `InChIKey` |
+| `PREFERRED_NAME`, else `NAME` | `Compound_Name` |
+| `SMILES`, `FORMULA`, `USI` | `Smiles`, `molecular_formula`, `library_usi` |
+| `CHEMONT_*`, `NPCLASSIFIER_*` | ClassyFire and NPClassifier classes |
+
+Keep `annotation_columns.inchikey_col: InChIKey`. Analog matches (`feature_analog_library_search/`) are not used: they match a library spectrum at a shifted precursor mass, so they are not identifications.
+
+### **Molecular network and predicted formulas**
+
+These optional files describe features without identifying them. They are shown in the explorer as context; they never count as annotations and are not tested.
+
+- **Molecular network** (`filtered_pairs.tsv`, either method): the GNPS2 molecular-network edges (`CLUSTERID1`, `CLUSTERID2` = feature `row ID`, `Cosine`). Edges are kept when both features are in the data after the blank filter, one per pair (the higher cosine), and written to `molecular_network.csv`. The explorer groups the analysed features into molecular families (connected parts of the network) and shows the family of an unidentified feature with its identified neighbours.
+- **Predicted formulas** (`formula_consensus.tsv`, Everything Bagel): `consensus_formula` and `formula_source` of each feature (`feature_id` = `row ID`). Features without a consensus formula get none; the low-confidence `raw_formula` is not used. They become the `predicted_formula` and `formula_source` columns of the annotation table. `formula_source` names the evidence: BUDDY with an estimated false-discovery rate ≤ 1% or ≤ 5%, agreement of network neighbours, or a library match.
+
+Without these files the run logs their absence and continues.
 
 ## **Proteomics Input (optional)**
 
@@ -103,9 +168,10 @@ Requirements:
 
 - Include one column for every configured dataset, such as `tx` and `mx`. When multiple MX chromatography/polarity combinations are configured, use one MX column per combination in the form `mx_<chromatography>_<polarity>`, e.g. `mx_hilic_neg`, `mx_c18_pos`; chromatography and `pos`/`neg` are lowercase.
 - Include a `unique_group` column with the shared sample name. Every row must have a nonblank `unique_group`.
-- Put the raw quantitative-table sample identifier in the dataset column. It must exactly match a sample header after the loader's normalization described above. For MX, this normally means omitting `.mzML` and ` Peak height`; verify the final normalized peak-height column names.
+- Put the raw quantitative-table sample identifier in the dataset column. It must exactly match a sample header after the loader's normalization described above. For MX, this normally means omitting `.mzML` and ` Peak height` (standard) or ` Peak area` (everything_bagel); the same link-table column serves both methods when the runs are the same.
 - Leave a dataset cell blank when that shared sample is absent from that datatype. A raw sample name may appear only once in each dataset column.
-- Remaining columns are sample categories/metadata. Include variables needed for grouping and analysis, and list the desired variables (including `group`) in `user_settings.variable_list` in `project.yml`.
+- Optional bookkeeping columns: `group` (the condition label, a combination of the metadata columns, e.g. `pH7-AM-Day1`; required when `analysis.replicate_pairing` is `unpaired`) and `replicate` (the replicate number). They label, align and colour samples but are not tested as factors unless `user_settings.design` names them, for example `block: [treatment, replicate]`.
+- Remaining columns are sample categories/metadata. Include every variable of the experiment (treatment, time...). Describe the experimental design (factors, repeated-measures block, contrasts) in `user_settings.design` in `project.yml`; see `project_config_parameters_explained.md`.
 
 The link table is what renames raw data sample columns to shared names and aligns the datasets. With overlap-only integration enabled, shared names must overlap across the datasets to be integrated.
 

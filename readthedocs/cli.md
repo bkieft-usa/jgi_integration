@@ -15,7 +15,7 @@ Inside the container, `jgi-integrate` is on the `PATH` and works from any folder
 
 | Command | What it does |
 |---|---|
-| `list` | Lists every run (project, data-processing hash, analysis hash, grouping method, whether enrichment and the explorer bundle exist). `configs_ok = False` means the saved configs are missing or do not hash to the run's name. |
+| `list` | Lists every run (project, data-processing hash, analysis hash, grouping method, whether groups and the explorer bundle exist). `configs_ok = False` means the saved configs are missing or do not hash to the run's name. |
 | `run` | Runs all stages, finishing with the explorer bundle. |
 | `build-explorer` | (Re)builds only the explorer bundle for an existing run. |
 | `explore` | Starts the interactive explorer in your browser. Builds the bundle first if it is missing or older than the run's outputs. |
@@ -37,7 +37,7 @@ jgi-integrate run -d 5d861c04 -a d38b6cf2  # resume or re-run a saved run (hashe
 | `--explorer-config FILE` | Optional `explorer.yml` (not part of the run hash). |
 | `--log-file FILE`, `-v` | Log file and verbose logging. |
 
-Stages, in order: `link, filter, normalize, devariance, replicability, scale, integrate, select_features, annotate, group_features, enrich, build_explorer`.
+Stages, in order: `link, filter, normalize, outlier_filter, scale, integrate, select_features, annotate, group_features, latent_factors, build_explorer`.
 
 When the run finishes, it prints the `explore` command for that run.
 
