@@ -1,4 +1,6 @@
+import logging
 import re
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -65,7 +67,7 @@ def _mean_null_cross_corr(rep_a, rep_b, n_signal=N_SIGNAL):
 
 BASE_PARAMS = {
     "filtering": {"presence_min_percent": 50, "magnitude_min_mean": 1},
-    "replicate_handling": {"method": "sd", "params": {"sd_threshold": 1.0, "majority_fraction": 0.5, "min_replicates": 2}},
+    "outlier_filter": {"method": "grubbs", "params": {"alpha": 0.01}},
 }
 
 
@@ -151,89 +153,252 @@ def test_raw_filters_semantics():
     assert prep.filter_features(df, "prenormalized", presence_min_percent=99, magnitude_min_mean=1e9).shape == df.shape
 
 
-def test_vst_log_transform():
-    """VST output properties: non-negative, finite, variance more stable than log2 across count levels."""
-    rng = np.random.default_rng(42)
-    # Simulate counts spanning low (mean~1) to high (mean~1000) range
-    low_counts = pd.DataFrame(rng.poisson(1, (50, 10)), index=[f"low_{i}" for i in range(50)], dtype=float)
-    high_counts = pd.DataFrame(rng.poisson(1000, (50, 10)), index=[f"high_{i}" for i in range(50)], dtype=float)
-    data = pd.concat([low_counts, high_counts])
-
-    vst_out = prep.log_transform(data, "tx", pseudocount=1.0, log_transform_method="vst")
-    log2_out = prep.log_transform(data, "tx", pseudocount=1.0, log_transform_method="log2")
-
-    # VST output must be finite and non-negative (arcsinh(sqrt(x>=0)) >= 0)
-    assert np.isfinite(vst_out.to_numpy()).all()
-    assert (vst_out.to_numpy() >= 0).all()
-
-    # VST should have lower variance spread across mean levels than log2
-    # (coefficient of variation of per-feature variance should be smaller for VST)
-    vst_var = vst_out.var(axis=1)
-    log2_var = log2_out.var(axis=1)
-    vst_cv = vst_var.std() / vst_var.mean()
-    log2_cv = log2_var.std() / log2_var.mean()
-    assert vst_cv < log2_cv, "VST should have more uniform variance across count levels than log2"
-
-    # auto for tx should resolve to vst
-    auto_out = prep.log_transform(data, "tx", pseudocount=1.0, log_transform_method="auto")
-    pd.testing.assert_frame_equal(auto_out, vst_out)
-
-    # auto for mx/px should resolve to log2 (requires positive values)
-    mx_data = pd.DataFrame(rng.lognormal(10, 1, (20, 10)), index=[f"mx_{i}" for i in range(20)])
-    auto_mx = prep.log_transform(mx_data, "mx", log_transform_method="auto")
-    log2_mx = prep.log_transform(mx_data, "mx", log_transform_method="log2")
-    pd.testing.assert_frame_equal(auto_mx, log2_mx)
+def _counts(seed=11, n_genes=400, n_samples=6):
+    rng = np.random.default_rng(seed)
+    depth = np.exp(rng.normal(0, 0.5, n_samples))
+    mu = rng.lognormal(4, 1.5, n_genes)[:, None] * depth[None, :]
+    return pd.DataFrame(rng.poisson(mu), index=[f"tx_g{i}" for i in range(n_genes)],
+                        columns=[f"s{j}" for j in range(n_samples)])
 
 
-def test_vst_default_in_pipeline(synthetic):
-    """VST is the default log transform for raw tx data; log2 remains available."""
-    params_vst = {**BASE_PARAMS}  # auto → vst for tx
-    params_log2 = {**BASE_PARAMS, "log_transform_method": "log2"}
-
-    res_vst = prep.preprocess_dataset(synthetic["tx"], "tx", "raw", params_vst, SAMPLE_TO_GROUP, dataset_name="tx")
-    res_log2 = prep.preprocess_dataset(synthetic["tx"], "tx", "raw", params_log2, SAMPLE_TO_GROUP, dataset_name="tx")
-
-    # Both produce finite log matrices
-    assert np.isfinite(res_vst["log"].to_numpy()).all()
-    assert np.isfinite(res_log2["log"].to_numpy()).all()
-
-    # VST and log2 produce different log matrices
-    assert not np.allclose(res_vst["log"].to_numpy(), res_log2["log"].to_numpy())
-
-    # VST output is non-negative (arcsinh(sqrt(x>=0)) >= 0)
-    assert (res_vst["log"].to_numpy() >= 0).all()
-
-
-def test_impute_feature_minimum():
-    df = pd.DataFrame([[0, 4.0, 2.0], [3.0, 0, 0], [0, 0, 0]], index=list("abc"))
-    out = prep.impute_feature_minimum(df)
-    assert list(out.index) == ["a", "b"]
-    assert out.loc["a"].tolist() == [2.0, 4.0, 2.0]
-    assert out.loc["b"].tolist() == [3.0, 3.0, 3.0]
+def test_log2_cpm_matches_voom_formula():
+    counts = _counts()
+    res = prep.normalize_and_transform(counts, "tx", "raw", "linear", normalization_method="median_of_ratios")
+    sf = prep.median_of_ratios_size_factors(counts)
+    N = sf * np.exp(np.log(counts.sum(axis=0)).mean())
+    expected = np.log2((counts + 0.5) / (N + 1) * 1e6)
+    pd.testing.assert_frame_equal(res["log"], expected)
+    np.testing.assert_allclose(res["effective_library_size"].to_numpy(), N.to_numpy())
+    assert res["effective_library_size"].name == "effective_library_size"
+    assert res["effective_library_size"].index.name == "sample"
+    assert res["detected"].equals(counts > 0)
+    # tic size factors make N the raw library size: classic voom log-CPM
+    tic = prep.normalize_and_transform(counts, "tx", "raw", "linear", normalization_method="tic")
+    pd.testing.assert_frame_equal(tic["log"], _voom(counts.astype(float)))
+    # full log2 units: a four-fold count difference is 2 log2 units
+    two = pd.DataFrame({"a": [1000.0] * 50, "b": [1000.0] * 49 + [4000.0]})
+    logm = prep.normalize_and_transform(two, "tx", "raw", "linear", normalization_method="none")["log"]
+    assert abs((logm["b"] - logm["a"]).iloc[-1] - 2.0) < 0.01
 
 
-def test_variance_filter_removes_lowest():
-    rng = np.random.default_rng(2)
-    flat = pd.DataFrame(rng.normal(10, 0.01, (25, 10)), index=[f"flat{i}" for i in range(25)])
-    var = pd.DataFrame(rng.normal(10, 2.0, (75, 10)), index=[f"var{i}" for i in range(75)])
-    out = prep.filter_low_variance(pd.concat([flat, var]), "percent", 25, mean_adjusted=False)
-    assert out.shape[0] == 75 and not any(i.startswith("flat") for i in out.index)
-    assert prep.filter_low_variance(pd.concat([flat, var]), "none", 25).shape[0] == 100
+def test_log2_cpm_default_and_prenormalized_linear_tx(synthetic):
+    res = prep.preprocess_dataset(synthetic["tx"], "tx", "raw", BASE_PARAMS, SAMPLE_TO_GROUP, dataset_name="tx")
+    assert np.isfinite(res["log"].to_numpy()).all()
+    filtered = res["filtered"].astype(float)
+    N = res["effective_library_size"]
+    pd.testing.assert_frame_equal(res["log"], np.log2((filtered + 0.5) / (N + 1) * 1e6))
+    # prenormalized linear tx: log2-CPM without re-normalization and no effective library sizes
+    pre = prep.normalize_and_transform(synthetic["tx"], "tx", "prenormalized", "linear")
+    assert pre["effective_library_size"] is None
+    G = np.exp(np.log(synthetic["tx"].sum(axis=0)).mean())
+    pd.testing.assert_frame_equal(pre["log"], np.log2((synthetic["tx"].astype(float) + 0.5) / (G + 1) * 1e6))
+    # mx/px never get effective library sizes
+    mx = prep.preprocess_dataset(synthetic["mx"], "mx", "raw", BASE_PARAMS, SAMPLE_TO_GROUP, dataset_name="mx")
+    assert mx["effective_library_size"] is None
 
 
-def test_replicate_filter_is_condition_aware():
-    rng = np.random.default_rng(3)
-    cols = SAMPLES
-    data = pd.DataFrame(rng.normal(8, 0.1, (3, 12)), index=["stable", "noisy_everywhere", "noisy_one_group"], columns=cols)
-    data.loc["noisy_everywhere"] = rng.normal(8, 3.0, 12)
-    data.loc["noisy_one_group", ["A_0", "A_1", "A_2"]] = [4.0, 8.0, 12.0]
-    detected = pd.DataFrame(True, index=data.index, columns=cols)
-    out = prep.filter_unreliable_features(data, detected, SAMPLE_TO_GROUP, sd_threshold=1.0)
-    assert list(out.index) == ["stable", "noisy_one_group"]
-    # a group in which the feature is detected in fewer than min_replicates samples is not evaluated
-    detected.loc["noisy_everywhere", :] = False
-    out = prep.filter_unreliable_features(data, detected, SAMPLE_TO_GROUP, sd_threshold=1.0)
-    assert "noisy_everywhere" in out.index
+def test_non_detects_set_to_two_thirds_of_each_table_minimum():
+    """Each mx table (chromatography/polarity) has its own detection limit, so its own floor."""
+    idx = ["mx_a_hilic_pos", "mx_b_hilic_pos", "mx_c_c18_neg", "mx_d_c18_neg", "mx_e_c18_neg"]
+    lin = pd.DataFrame([[100.0, 0.0, 300.0], [50.0, 80.0, 0.0], [9.0, np.nan, 12.0], [0.0, 0.0, 0.0],
+                        [30.0, 40.0, 60.0]], index=idx, columns=["s1", "s2", "s3"])
+    out = prep.fill_non_detects(lin, "mx")
+    assert list(out.index) == ["mx_a_hilic_pos", "mx_b_hilic_pos", "mx_c_c18_neg", "mx_e_c18_neg"]  # never detected
+    assert out.at["mx_a_hilic_pos", "s2"] == out.at["mx_b_hilic_pos", "s3"] == pytest.approx(np.log2(2 / 3 * 50))
+    assert out.at["mx_c_c18_neg", "s2"] == pytest.approx(np.log2(2 / 3 * 9))
+    detected = (lin.loc[out.index] > 0).to_numpy()
+    np.testing.assert_allclose(out.to_numpy()[detected], np.log2(lin.loc[out.index].to_numpy()[detected]))
+    assert prep.fill_non_detects(lin, "mx", fraction=0.5).at["mx_c_c18_neg", "s2"] == pytest.approx(np.log2(4.5))
+
+
+def test_feature_absent_in_one_group_sits_at_the_table_floor(synthetic):
+    data = synthetic["mx"].copy()
+    target = data.index[data.gt(0).all(axis=1)][0]
+    group_a = ["A_0", "A_1", "A_2"]
+    data.loc[target, group_a] = 0.0
+    res = prep.preprocess_dataset(data, "mx", "raw", {}, SAMPLE_TO_GROUP, dataset_name="mx")
+    logd, det = res["log"], res["detected"]
+    table = [i for i in logd.index if i.rsplit("_", 1)[1] == target.rsplit("_", 1)[1]]
+    floor = np.log2(2 / 3) + logd.loc[table].where(det.loc[table]).min().min()
+    assert np.allclose(logd.loc[target, group_a], floor)                 # one floor per table, no randomness
+    assert np.allclose(logd.loc[table].where(~det.loc[table]).stack(), floor)
+    assert det.loc[target, group_a].sum() == 0
+    raw_positive = res["filtered"].loc[logd.index] > 0                   # every zero is flagged as not detected
+    assert (det.to_numpy() == raw_positive.to_numpy()).all()
+    again = prep.preprocess_dataset(data, "mx", "raw", {}, SAMPLE_TO_GROUP, dataset_name="mx")
+    pd.testing.assert_frame_equal(logd, again["log"])
+
+
+def test_imputation_config_is_validated(synthetic):
+    with pytest.raises(ValueError):
+        prep.preprocess_dataset(synthetic["mx"], "mx", "raw", {"imputation": {"method": "min"}}, SAMPLE_TO_GROUP, dataset_name="mx")
+    for removed in ({"q": 0.01}, {"method": "minprob"}, {"seed": 1}):           # MinProb was removed
+        with pytest.raises(ValueError, match="MinProb was removed"):
+            prep.preprocess_dataset(synthetic["mx"], "mx", "raw", {"imputation": removed}, SAMPLE_TO_GROUP,
+                                    dataset_name="mx")
+    with pytest.raises(ValueError, match="fraction"):
+        prep.preprocess_dataset(synthetic["mx"], "mx", "raw", {"imputation": {"fraction": 1.5}}, SAMPLE_TO_GROUP,
+                                dataset_name="mx")
+
+
+def test_recenter_samples_raises_on_raw_input():
+    with pytest.raises(ValueError, match="recenter_samples"):
+        prep.normalize_and_transform(_counts(), "tx", "raw", "linear", recenter_samples=True)
+
+
+def test_recenter_samples_per_group_on_detected_values():
+    rng = np.random.default_rng(13)
+    n, cols = 200, [f"s{j}" for j in range(6)]
+    pos = rng.normal(14, 2, (n, 1)) + rng.normal(0, 0.3, (n, 6)) + np.array([0, 1, 2, 0, 1, 2.0])
+    neg = rng.normal(12, 2, (n, 1)) + rng.normal(0, 0.3, (n, 6)) + np.array([2, 0, 1, 0, 2, 1.0])
+    index = [f"mx_{i}_hilic_pos" for i in range(n)] + [f"mx_{i}_hilic_neg" for i in range(n)]
+    linear = pd.DataFrame(2.0 ** np.vstack([pos, neg]), columns=cols, index=index)
+    linear.iloc[: n // 2, 0] = 0.0  # sample s0 loses half of its positive-mode features (imputed low)
+    res = prep.normalize_and_transform(linear, "mx", "prenormalized", "linear", recenter_samples=True)
+    detected_log = res["log"].where(res["detected"].astype(bool))
+    for suffix in ("_pos", "_neg"):
+        medians = detected_log.loc[detected_log.index.str.endswith(suffix)].median(axis=0)
+        assert medians.max() - medians.min() < 1e-9
+
+
+def test_outlier_filter_drops_inconsistent_replicate_keeps_group_shift():
+    rng = np.random.default_rng(14)
+    cols = [f"{g}_{r}" for g in "ABCD" for r in range(3)]
+    groups = {c: c.split("_")[0] for c in cols}
+    data = pd.DataFrame(rng.normal(10, 0.2, (4, 12)), index=["spike", "shift", "spike_in_shift", "noise"],
+                        columns=cols)
+    data.loc["spike", "B_1"] += 3.0                                   # one replicate disagrees with its group
+    data.loc["shift", ["B_0", "B_1", "B_2"]] += 6.0                  # a real group difference
+    data.loc["spike_in_shift", ["B_0", "B_1", "B_2", "D_0", "D_1", "D_2"]] += 6.0
+    data.loc["spike_in_shift", "D_2"] += 3.0                          # a bad replicate within a large effect
+    res = prep.replicate_outlier_pvalues(data, groups)
+    assert res.loc["spike", "sample"] == "B_1" and res.loc["spike_in_shift", "sample"] == "D_2"
+    out = prep.run_outlier_filter(data, BASE_PARAMS, groups, "px")
+    assert list(out.index) == ["shift", "noise"]
+    assert prep.run_outlier_filter(data, {"outlier_filter": {"method": "none"}}, groups, "px").shape == data.shape
+    assert prep.run_outlier_filter(data, {}, groups, "px").shape == data.shape
+    with pytest.raises(ValueError):
+        prep.run_outlier_filter(data, {"outlier_filter": {"method": "sd"}}, groups, "px")
+
+
+def test_outlier_filter_ignores_group_means_and_spread():
+    """The statistic reads only the direction of the residuals from the group means, so group effects and
+    the size of the replicate spread leave it unchanged (it is independent of the tests of the means)."""
+    rng = np.random.default_rng(17)
+    cols = [f"{g}_{r}" for g in "ABCDE" for r in range(3)]
+    groups = {c: c.split("_")[0] for c in cols}
+    data = pd.DataFrame(rng.normal(size=(500, 15)), columns=cols)
+    effects = pd.DataFrame(np.repeat(rng.normal(0, 5, (500, 5)), 3, axis=1), columns=cols)
+    base = prep.replicate_outlier_pvalues(data, groups)
+    shifted = prep.replicate_outlier_pvalues(data * 7.0 + effects, groups)
+    np.testing.assert_allclose(base["p"], shifted["p"], rtol=1e-8, atol=1e-12)
+    assert (base["sample"] == shifted["sample"]).all()
+
+
+def test_outlier_filter_single_samples_missing_values_and_too_few_replicates(caplog):
+    rng = np.random.default_rng(18)
+    cols = [f"{g}_{r}" for g in "ABC" for r in range(3)] + ["solo"]
+    groups = {c: c.split("_")[0] for c in cols if c != "solo"} | {"solo": "S"}
+    data = pd.DataFrame(rng.normal(10, 0.2, (3, 10)), index=["solo_up", "nan", "flat"], columns=cols)
+    data.loc["solo_up", "solo"] += 8.0             # a group of one has no replicates to disagree with
+    data.loc["nan", ["A_0", "B_2"]] = np.nan       # missing values are left out
+    data.loc["flat"] = 10.0
+    res = prep.replicate_outlier_pvalues(data, groups)
+    assert res.loc["solo_up", "sample"] != "solo" and res.loc["solo_up", "p"] > 0.01
+    assert 0 < res.loc["nan", "p"] <= 1 and res.loc["flat", "p"] == 1.0
+    unlabeled = prep.replicate_outlier_pvalues(data, {c: g for c, g in groups.items() if c != "solo"})
+    np.testing.assert_allclose(unlabeled["p"], res["p"])
+    two = pd.DataFrame(rng.normal(size=(5, 3)), columns=["a", "b", "c"])
+    with caplog.at_level(logging.WARNING):
+        assert prep.filter_replicate_outliers(two, {"a": "x", "b": "x", "c": "y"}).shape == two.shape
+    assert "too few replicates" in caplog.text
+
+
+def test_outlier_filter_leaves_out_absent_groups_and_names_a_shifted_sample(caplog):
+    rng = np.random.default_rng(20)
+    cols = [f"{g}_{r}" for g in "ABCD" for r in range(3)]
+    groups = {c: c.split("_")[0] for c in cols}
+    data = pd.DataFrame(rng.normal(10, 0.1, (2, 12)), index=["absent", "dropout"], columns=cols)
+    data.loc["absent", ["A_0", "A_1", "A_2"]] = [-4.0, 1.0, 1.1]   # zero counts: floors set by library size
+    data.loc["dropout", "B_2"] = 3.0                                 # not detected while B_0 and B_1 were
+    detected = pd.DataFrame(1, index=data.index, columns=cols)
+    detected.loc["absent", ["A_0", "A_1", "A_2"]] = 0
+    detected.loc["dropout", "B_2"] = 0
+    p = prep.replicate_outlier_pvalues(data, groups, detected)["p"]
+    assert p["absent"] > 0.01 and p["dropout"] < 0.01
+    assert prep.replicate_outlier_pvalues(data, groups)["p"]["absent"] < 0.01       # judged without the mask
+    shifted = pd.DataFrame(rng.normal(10, 0.1, (200, 12)), columns=cols)
+    shifted["C_1"] -= 3.0                                            # a whole sample is off
+    with caplog.at_level(logging.WARNING):
+        out = prep.filter_replicate_outliers(shifted, groups, 0.01)
+    assert len(out) < 20 and "'C_1' is the outlying replicate" in caplog.text
+
+
+def test_outlier_threshold_removes_about_alpha_of_clean_features():
+    rng = np.random.default_rng(16)
+    for n_groups, reps in ((1, 6), (1, 36), (4, 3), (12, 3), (2, 6)):
+        cols = [f"g{g}_{r}" for g in range(n_groups) for r in range(reps)]
+        clean = pd.DataFrame(rng.normal(size=(20000, len(cols))), columns=cols)
+        out = prep.filter_replicate_outliers(clean, {c: c.split("_")[0] for c in cols}, alpha=0.01)
+        assert abs(1 - len(out) / len(clean) - 0.01) < 0.005, (n_groups, reps)
+
+
+def test_outlier_filter_with_one_group_is_grubbs_test():
+    from scipy import stats
+    rng = np.random.default_rng(19)
+    n, alpha = 12, 0.01
+    t = stats.t.isf(alpha / (2 * n), n - 2)
+    g_crit = (n - 1) / np.sqrt(n) * np.sqrt(t * t / (n - 2 + t * t))
+    data = pd.DataFrame(rng.normal(size=(5000, n)), columns=[f"s{i}" for i in range(n)])
+    data.iloc[:500, 0] += 7.0
+    grubbs = (data.sub(data.mean(axis=1), axis=0).abs().max(axis=1) / data.std(axis=1)) > g_crit
+    p = prep.replicate_outlier_pvalues(data, {c: "all" for c in data.columns})["p"]
+    assert ((p < alpha) == grubbs).all() and grubbs.iloc[:500].mean() > 0.9
+
+
+def test_unpaired_guard_on_number_of_conditions(caplog):
+    rng = np.random.default_rng(15)
+
+    def data_for(n_groups):
+        cols = [f"G{g}_{r}" for g in range(n_groups) for r in range(3)]
+        return pd.DataFrame(rng.normal(0, 1, (20, len(cols))), columns=cols), {c: c.split("_")[0] for c in cols}
+
+    for k in (2, 3):
+        df, groups = data_for(k)
+        with pytest.raises(ValueError, match="at least 4 conditions"):
+            prep.represent(df, "unpaired", groups)
+    df, groups = data_for(4)
+    with caplog.at_level(logging.WARNING):
+        assert prep.represent(df, "unpaired", groups).shape == (20, 4)
+    assert "only 4 conditions" in caplog.text
+    caplog.clear()
+    df, groups = data_for(8)
+    with caplog.at_level(logging.WARNING):
+        prep.represent(df, "unpaired", groups)
+    assert "conditions" not in caplog.text
+
+
+def test_select_features_budget_uses_max_features(tmp_path):
+    hlp = pytest.importorskip("tools.helpers")
+    rng = np.random.default_rng(16)
+    cols = [f"s{j}" for j in range(8)]
+    blocks = {t: pd.DataFrame(rng.normal(10, rng.uniform(0.1, 2, (n, 1)), (n, 8)), columns=cols,
+                              index=[f"f{i}" for i in range(n)]) for t, n in (("tx", 60), ("mx", 40))}
+    datasets = [SimpleNamespace(dataset_name=t, outlier_filtered_data=df) for t, df in blocks.items()]
+    integrated = pd.concat([prep.zscore_samples(df.set_axis([f"{t}_{i}" for i in df.index]))
+                            for t, df in blocks.items()])
+    config = {"method": "variance", "params": {"max_features": 30, "block_scale": False}}
+    out = hlp.perform_feature_selection(integrated, None, config, output_dir=str(tmp_path),
+                                        output_filename="selected.csv", datasets=datasets)
+    assert out.shape[0] == 30
+    assert out.index.str.startswith("tx_").sum() == 15 and out.index.str.startswith("mx_").sum() == 15
+    # the most variable features of each block (mean-adjusted) are the ones kept
+    top_mx = prep.variance_score(blocks["mx"]).sort_values(ascending=False).index[:15]
+    assert set(out.index[out.index.str.startswith("mx_")]) == {f"mx_{i}" for i in top_mx}
+    config["params"]["max_features"] = 1000
+    out = hlp.perform_feature_selection(integrated, None, config, output_dir=str(tmp_path),
+                                        output_filename="selected.csv", datasets=datasets)
+    assert out.shape[0] == 100
 
 
 def test_detect_scales():
@@ -302,7 +467,7 @@ def test_scenarios(synthetic, scenario, pairing):
         assert res["tx"]["filtered"].shape == synthetic["tx"].shape  # raw filters never run
     assert res["mx"]["report"]["detected_scale"] == "linear"
 
-    reps = {t: prep.represent(res[t]["replicate_filtered"], pairing, SAMPLE_TO_GROUP) for t in types}
+    reps = {t: prep.represent(res[t]["outlier_filtered"], pairing, SAMPLE_TO_GROUP) for t in types}
     expected_cols = sorted(SAMPLES) if pairing == "paired" else sorted(GROUPS)
     for t in types:
         assert sorted(reps[t].columns) == expected_cols
@@ -319,14 +484,19 @@ def test_scenarios(synthetic, scenario, pairing):
 
 
 def test_depth_artifact_not_inflating_cross_datatype_correlation(synthetic):
-    def null_corr(normalization):
-        params = {"filtering": {"presence_min_percent": 50}, "sample_normalization": normalization}
-        res = _run(synthetic, ("tx", "mx"), "raw", params)
-        reps = {t: prep.zscore_samples(res[t]["replicate_filtered"]) for t in ("tx", "mx")}
+    """A shared depth artifact induces cross-data-type correlation among null features unless samples
+    are normalized (median-of-ratios for tx counts, PQN for mx peak heights)."""
+    def null_corr(methods):
+        reps = {}
+        for t in ("tx", "mx"):
+            params = {"filtering": {"presence_min_percent": 50}, "normalization_method": methods[t]}
+            res = prep.preprocess_dataset(synthetic[t], t, "raw", params, SAMPLE_TO_GROUP, dataset_name=t)
+            reps[t] = prep.zscore_samples(res["outlier_filtered"])
         tx = reps["tx"].loc[[i for i in reps["tx"].index if _feature_number(i) >= N_SIGNAL]]
         mx = reps["mx"].loc[[i for i in reps["mx"].index if _feature_number(i) >= N_SIGNAL]]
         return _mean_null_cross_corr(tx, mx, 0)
 
-    normalized, unnormalized = null_corr("auto"), null_corr("none")
+    normalized = null_corr({"tx": "median_of_ratios", "mx": "pqn"})
+    unnormalized = null_corr({"tx": "none", "mx": "none"})
     assert normalized < 0.35
     assert normalized < unnormalized - 0.1

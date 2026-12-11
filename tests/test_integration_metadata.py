@@ -148,13 +148,11 @@ def test_multichromatography_annotation_ids_include_chromatography_and_polarity(
     compound_dir.mkdir(parents=True)
     pd.DataFrame({
         "#Scan#": [7],
+        "MQScore": [0.9],
+        "SharedPeaks": [8],
         "InChIKey": ["TEST-KEY"],
         "Compound_Name": ["test compound"],
     }).to_csv(compound_dir / "negative_library-results.tsv", sep="\t", index=False)
-    monkeypatch.setattr(hlp, "_build_inchikey_to_cpd", lambda _: {})
-    monkeypatch.setattr(hlp, "_build_inchikey_prefix_to_cpd", lambda _: {})
-    monkeypatch.setattr(hlp, "_build_fuzzy_name_candidates", lambda _: ([], []))
-    monkeypatch.setattr(hlp, "resolve_modelseed_ids", lambda *args: None)
 
     annotation = hlp.generate_mx_annotation_table(
         raw_data=pd.DataFrame({"CompoundID": ["mx_7_hilic_neg"]}),

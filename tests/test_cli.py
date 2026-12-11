@@ -16,19 +16,20 @@ def test_parser_commands():
     assert a.command == "run" and a.stop_after == "group_features" and a.no_explorer
     a = p.parse_args(["explore", "--bundle", "b", "--port", "9000", "--host", "0.0.0.0"])
     assert a.port == 9000 and a.host == "0.0.0.0"
-    a = p.parse_args(["build-explorer", "--project-dir", "P", "-d", "aaaaaaaa", "-a", "bbbbbbbb", "--n-permutations", "10"])
-    assert a.data_processing_hash == "aaaaaaaa" and a.n_permutations == 10
+    a = p.parse_args(["build-explorer", "--project-dir", "P", "-d", "aaaaaaaa", "-a", "bbbbbbbb", "--force"])
+    assert a.data_processing_hash == "aaaaaaaa" and a.force
     with pytest.raises(SystemExit):
         p.parse_args(["run", "--config-dir", "c", "--start-at", "not_a_stage"])
 
 
 def test_stage_selection():
     pl = pytest.importorskip("tools.pipeline")
-    names = [n for n, _ in pl.select_stages("integrate", "enrich")]
-    assert names == ["integrate", "select_features", "annotate", "group_features", "enrich"]
+    names = [n for n, _ in pl.select_stages("integrate", "latent_factors")]
+    assert names == ["integrate", "select_features", "annotate", "group_features", "latent_factors"]
     assert "build_explorer" not in [n for n, _ in pl.select_stages(skip=["build_explorer"])]
+    assert "enrich" not in pl.STAGE_NAMES
     with pytest.raises(ValueError):
-        pl.select_stages("enrich", "link")
+        pl.select_stages("latent_factors", "link")
     assert pl.STAGE_NAMES == runs.STAGE_NAMES
 
 
@@ -71,7 +72,7 @@ def test_run_record_writes_hashed_snapshot_not_edited_file(tmp_path):
     (cfg / "data_processing.yml").write_text(yaml.safe_dump({"datasets": {"tx": {"dataset_dir": "transcriptomics"}}}))
     (cfg / "analysis.yml").write_text(yaml.safe_dump({"analysis": {"replicate_pairing": "paired"}}))
     project = objs.Project(config_dir=str(cfg))
-    assert project.study_variables == []          # variable_list is optional
+    assert project.design_config is None          # design is optional (automatic additive model)
     # the user edits analysis.yml while the run is going
     (cfg / "analysis.yml").write_text(yaml.safe_dump({"analysis": {"replicate_pairing": "unpaired"}}))
     manifest = project.save_run_record(stage_timings={"link": 1.0}, argv=["x"])
@@ -107,7 +108,7 @@ def test_start_and_stop_explorer_in_background(tmp_path, monkeypatch):
     from tools.explorer_bundle.build import build_explorer_bundle
 
     a = make_run(str(tmp_path / "run"), "network_modules")
-    build_explorer_bundle(a, explorer_config={"n_permutations": 19}, run_info=run_info("network_modules"), force=True)
+    build_explorer_bundle(a, run_info=run_info("network_modules"), force=True)
     monkeypatch.setattr(el, "_STATE_DIR", str(tmp_path / "state"))
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
