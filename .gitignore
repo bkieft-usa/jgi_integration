@@ -1,5 +1,6 @@
-__pycache__
-*/__pycache__
+# compiled Python: never committed (checked by .github/workflows/no-compiled-python.yml)
+__pycache__/
+*.py[cod]
 */.ipynb_checkpoints
 */.DS_Store
 .ipynb_checkpoints
