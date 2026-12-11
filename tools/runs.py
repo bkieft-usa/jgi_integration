@@ -4,8 +4,8 @@ from __future__ import annotations
 from typing import Dict
 
 STAGE_NAMES = [
-    "link", "filter", "normalize", "devariance", "replicability", "scale", "integrate",
-    "select_features", "annotate", "group_features", "enrich", "build_explorer",
+    "link", "filter", "normalize", "outlier_filter", "scale", "integrate",
+    "select_features", "annotate", "group_features", "latent_factors", "build_explorer",
 ]
 
 
@@ -22,9 +22,11 @@ def infer_grouping_method(analysis_dir: str):
     import pandas as pd
     if os.path.isdir(os.path.join(analysis_dir, "wgcna_results")):
         return "wgcna"
-    edges = os.path.join(analysis_dir, "feature_network_edge_table.csv")
-    if os.path.exists(edges) and os.path.getsize(edges) > 64:
+    if os.path.exists(os.path.join(analysis_dir, "feature_network_graph.graphml")):
         return "network_modules"
+    edges = os.path.join(analysis_dir, "feature_network_edge_table.csv")
+    if os.path.exists(edges) and os.path.getsize(edges) > 64:  # edges but no correlation graph: the k-NN graph
+        return "leiden_knn"
     nodes = os.path.join(analysis_dir, "feature_network_node_table.csv")
     if os.path.exists(nodes):
         groups = pd.read_csv(nodes, usecols=lambda c: c == "group")
@@ -81,7 +83,6 @@ def list_runs(results_dir: str):
             "grouping_method": grouping,
             "configs_ok": ok,
             "has_groups": os.path.exists(os.path.join(analysis_dir, "feature_network_node_table.csv")),
-            "has_enrichment": os.path.exists(os.path.join(analysis_dir, "enrichment", "enrichment_long.csv")),
             "has_explorer": os.path.exists(os.path.join(analysis_dir, "explorer", "manifest.json")),
             "modified": datetime.fromtimestamp(os.path.getmtime(analysis_dir)).strftime("%Y-%m-%d %H:%M"),
             "analysis_dir": analysis_dir,

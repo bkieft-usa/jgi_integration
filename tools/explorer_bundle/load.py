@@ -33,6 +33,21 @@ def _read_matrix(path: str) -> pd.DataFrame:
 
 
 @dataclass
+class DatasetData:
+    """Per-dataset inputs of the metadata tests (feature IDs prefixed with the dataset name)."""
+    name: str
+    log_data: pd.DataFrame                    # normalized log2 scale of the integrated features (outlier_filtered_data)
+    detected: Optional[pd.DataFrame]          # 1 observed / 0 zero or not detected (same shape as log_data)
+    input_state: str                          # raw | prenormalized (input_report.json)
+    counts: Optional[pd.DataFrame] = None     # raw tx: filtered counts (voom)
+    lib_size: Optional[pd.Series] = None      # raw tx: effective library sizes (voom)
+
+    @property
+    def use_voom(self) -> bool:
+        return self.counts is not None and self.lib_size is not None
+
+
+@dataclass
 class RunData:
     analysis_dir: str
     dataset_names: List[str]
@@ -41,18 +56,126 @@ class RunData:
     z_selected: pd.DataFrame         # features used for grouping x columns
     metadata: pd.DataFrame           # aligned to matrix columns
     sample_metadata: pd.DataFrame    # one row per sample (unique_group), for per-dataset log data
-    log_data: Dict[str, pd.DataFrame]  # dataset -> log-scale features x samples (prefixed IDs)
+    datasets: Dict[str, DatasetData]  # dataset -> log-scale data and test inputs
     annotations: pd.DataFrame        # feature_annotation_table (feature_id column)
     groups: pd.Series                # feature_id -> group label (selected/grouped features)
     edges: pd.DataFrame              # source, target, weight (may be empty)
     structure_dir: Optional[str] = None
     sources: Dict[str, float] = field(default_factory=dict)
+    latent: Optional["LatentFactorData"] = None
+    mx_network: pd.DataFrame = field(default_factory=lambda: pd.DataFrame(columns=MX_NETWORK_COLUMNS))
+    gene_coords: pd.DataFrame = field(default_factory=lambda: pd.DataFrame(columns=GENE_COORD_COLUMNS))
 
 
-def source_files(analysis_dir: str) -> List[str]:
-    names = ["integrated_data.csv", "integrated_data_selected.csv", "integrated_metadata.csv",
-             "feature_annotation_table.csv", "feature_network_node_table.csv", "feature_network_edge_table.csv"]
-    return [os.path.join(analysis_dir, n) for n in names]
+@dataclass
+class LatentFactorData:
+    """Outputs of the ``latent_factors`` stage (MOFA+)."""
+    info: dict                                   # training.json
+    factors: Optional[pd.DataFrame] = None       # samples x factors
+    weights: Dict[str, pd.DataFrame] = field(default_factory=dict)   # data type -> features x factors
+    variance: Optional[pd.DataFrame] = None      # factors x (data types, factor_class, stability)
+
+    @property
+    def skipped(self) -> Optional[str]:
+        return self.info.get("skipped")
+
+
+LATENT_DIR = "latent_factors"
+ANALYSIS_SOURCES = ["integrated_data.csv", "integrated_data_selected.csv", "integrated_metadata.csv",
+                    "feature_annotation_table.csv", "feature_network_node_table.csv",
+                    "feature_network_edge_table.csv", f"{LATENT_DIR}/training.json",
+                    f"{LATENT_DIR}/factors.csv", f"{LATENT_DIR}/variance_explained.csv"]
+DATASET_SOURCES = ["outlier_filtered_data.csv", "detected_mask.csv", "input_report.json", "filtered_data.csv",
+                   "effective_library_size.csv", "molecular_network.csv", "gene_coordinates.csv"]
+MX_NETWORK_COLUMNS = ["source", "target", "cosine"]
+GENE_COORD_COLUMNS = ["feature_id", "gene_id", "seqid", "start", "end", "strand", "product", "name"]
+
+
+def dataset_dir_name(ds: str, datasets_config: Optional[dict]) -> str:
+    return ((datasets_config or {}).get(ds) or {}).get("dataset_dir") or DATASET_DIR_DEFAULTS.get(ds, ds)
+
+
+def source_files(analysis_dir: str, dataset_names: Optional[List[str]] = None,
+                 datasets_config: Optional[dict] = None) -> List[str]:
+    """Run outputs the bundle is built from (the bundle is stale when any is newer)."""
+    out = [os.path.join(analysis_dir, n) for n in ANALYSIS_SOURCES]
+    out += [os.path.join(analysis_dir, LATENT_DIR, f"weights_{ds}.csv") for ds in dataset_names or []]
+    proc_dir = os.path.dirname(os.path.abspath(analysis_dir))
+    for ds in dataset_names or []:
+        out += [os.path.join(proc_dir, dataset_dir_name(ds, datasets_config), n) for n in DATASET_SOURCES]
+    return out
+
+
+def load_latent_factors(analysis_dir: str) -> Optional[LatentFactorData]:
+    """The ``latent_factors`` stage outputs, or None when the stage has not run."""
+    d = os.path.join(analysis_dir, LATENT_DIR)
+    info = read_json(os.path.join(d, "training.json"))
+    if info is None:
+        return None
+    out = LatentFactorData(info)
+    if out.skipped:
+        return out
+    out.factors = _read_matrix(os.path.join(d, "factors.csv"))
+    out.variance = pd.read_csv(os.path.join(d, "variance_explained.csv"), index_col=0)
+    for name in sorted(os.listdir(d)):
+        if name.startswith("weights_") and name.endswith(".csv"):
+            out.weights[name[len("weights_"):-len(".csv")]] = _read_matrix(os.path.join(d, name))
+    return out
+
+
+def _prefixed(df: pd.DataFrame, ds: str) -> pd.DataFrame:
+    df.index = [i if i.startswith(f"{ds}_") else f"{ds}_{i}" for i in df.index]
+    return df
+
+
+def load_dataset(proc_dir: str, ds: str, datasets_config: Optional[dict] = None) -> Optional[DatasetData]:
+    d = os.path.join(proc_dir, dataset_dir_name(ds, datasets_config))
+    path = os.path.join(d, "outlier_filtered_data.csv")
+    if not os.path.exists(path):
+        log.warning(f"No log-scale data for '{ds}' at {path}; its features get no metadata tests.")
+        return None
+    log_data = _prefixed(_read_matrix(path), ds)
+    detected = None
+    if os.path.exists(os.path.join(d, "detected_mask.csv")):
+        detected = _prefixed(_read_matrix(os.path.join(d, "detected_mask.csv")), ds)
+        detected = detected.reindex(index=log_data.index, columns=log_data.columns)
+    report = read_json(os.path.join(d, "input_report.json"), {}) or {}
+    state = str(report.get("input_state", "prenormalized"))
+    counts = lib = None
+    lib_path = os.path.join(d, "effective_library_size.csv")
+    if state == "raw" and os.path.exists(lib_path):  # raw tx counts: voom
+        counts = _prefixed(_read_matrix(os.path.join(d, "filtered_data.csv")), ds)
+        counts = counts.reindex(index=log_data.index, columns=log_data.columns)
+        lib_df = pd.read_csv(lib_path)
+        lib = pd.Series(lib_df["effective_library_size"].to_numpy(float), index=lib_df["sample"].astype(str))
+        lib = lib.reindex(log_data.columns)
+        if counts.isna().any().any() or lib.isna().any():
+            raise ValueError(f"'{ds}': filtered_data.csv / effective_library_size.csv do not match "
+                             "outlier_filtered_data.csv; rerun the normalize stage.")
+    return DatasetData(ds, log_data, detected, state, counts, lib)
+
+
+def load_context(proc_dir: str, dataset_names: List[str], datasets_config: Optional[dict] = None
+                 ) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Molecular-network edges of the mx datasets (``molecular_network.csv``) and genome coordinates of
+    the tx/px genes (``gene_coordinates.csv``); empty when a run has none."""
+    nets, coords = [], []
+    for ds in dataset_names:
+        d = os.path.join(proc_dir, dataset_dir_name(ds, datasets_config))
+        net_path, coord_path = os.path.join(d, "molecular_network.csv"), os.path.join(d, "gene_coordinates.csv")
+        if os.path.exists(net_path):
+            e = pd.read_csv(net_path)
+            if len(e):
+                nets.append(e[MX_NETWORK_COLUMNS].astype({"source": str, "target": str, "cosine": float}))
+        if os.path.exists(coord_path):
+            g = pd.read_csv(coord_path, dtype={"seqid": str, "gene_id": str, "strand": str})
+            if len(g):
+                g = g.rename(columns={g.columns[0]: "feature_id"})
+                g["feature_id"] = [f if f.startswith(f"{ds}_") else f"{ds}_{f}" for f in g["feature_id"].astype(str)]
+                coords.append(g[GENE_COORD_COLUMNS].astype({"start": "int64", "end": "int64"}))
+    net = pd.concat(nets, ignore_index=True) if nets else pd.DataFrame(columns=MX_NETWORK_COLUMNS)
+    gc = pd.concat(coords, ignore_index=True) if coords else pd.DataFrame(columns=GENE_COORD_COLUMNS)
+    return net, gc
 
 
 def infer_dataset_names(z: pd.DataFrame) -> List[str]:
@@ -101,23 +224,24 @@ def load_run(analysis_dir: str, dataset_names: Optional[List[str]] = None,
             key = edges[["source", "target"]].astype(str).apply(lambda r: tuple(sorted(r)), axis=1)
             edges = edges.loc[~key.duplicated()].reset_index(drop=True)
 
-    proc_dir = os.path.dirname(a)
-    log_data = {}
-    datasets_config = datasets_config or {}
+    proc_dir = os.path.dirname(os.path.abspath(a))
+    datasets = {}
     for ds in dataset_names:
-        ds_dir = (datasets_config.get(ds) or {}).get("dataset_dir") or DATASET_DIR_DEFAULTS.get(ds, ds)
-        path = os.path.join(proc_dir, ds_dir, "replicate_filtered_data.csv")
-        if not os.path.exists(path):
-            log.warning(f"No log-scale data for '{ds}' at {path}; feature-level tests will skip it.")
-            continue
-        df = _read_matrix(path)
-        df.index = [i if i.startswith(f"{ds}_") else f"{ds}_{i}" for i in df.index]
-        log_data[ds] = df
+        data = load_dataset(proc_dir, ds, datasets_config)
+        if data is not None:
+            integrated = z_all.index[z_all.index.str.startswith(f"{ds}_")]
+            if not data.log_data.index.sort_values().equals(integrated.sort_values()):
+                raise ValueError(f"'{ds}': outlier_filtered_data.csv and integrated_data.csv hold different features; "
+                                 "rerun the pipeline from the 'scale' stage.")
+            datasets[ds] = data
 
     structure_dir = os.path.join(a, "grouping_structure")
-    sources = {p: os.path.getmtime(p) for p in source_files(a) if os.path.exists(p)}
-    return RunData(a, dataset_names, pairing, z_all, z_sel, metadata, sample_meta, log_data, ann, groups, edges,
-                   structure_dir if os.path.isdir(structure_dir) else None, sources)
+    sources = {os.path.relpath(p, proc_dir): os.path.getmtime(p)
+               for p in source_files(a, dataset_names, datasets_config) if os.path.exists(p)}
+    mx_network, gene_coords = load_context(proc_dir, dataset_names, datasets_config)
+    return RunData(a, dataset_names, pairing, z_all, z_sel, metadata, sample_meta, datasets, ann, groups, edges,
+                   structure_dir if os.path.isdir(structure_dir) else None, sources, load_latent_factors(a),
+                   mx_network, gene_coords)
 
 
 def read_json(path: str, default=None):

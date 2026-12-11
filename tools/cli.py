@@ -119,7 +119,8 @@ def run_context(analysis_dir: str) -> dict:
         analysis_cfg = {k: v for k, v in analysis_cfg.items() if k == "replicate_pairing"}
     return {
         "dataset_names": dataset_names,
-        "requested_variables": (project_cfg.get("user_settings") or {}).get("variable_list") or [],
+        "design_config": (project_cfg.get("user_settings") or {}).get("design") or None,
+        "enrichment_config": analysis_cfg.get("pathway_enrichment"),
         "datasets_config": datasets_cfg,
         "run_info": {
             "project_name": (project_cfg.get("user_settings") or {}).get("project_name") or os.path.basename(project_dir),
@@ -189,8 +190,6 @@ def cmd_build_explorer(args) -> int:
     analysis_dir = resolve_analysis_dir(args)
     ctx = run_context(analysis_dir)
     explorer_cfg = _load_explorer_config(args.explorer_config)
-    if args.n_permutations is not None:
-        explorer_cfg["n_permutations"] = args.n_permutations
     out = build_explorer_bundle(analysis_dir, explorer_config=explorer_cfg, force=args.force, **ctx)
     print(f"Explorer bundle: {out}")
     return 0
@@ -206,10 +205,11 @@ def cmd_explore(args) -> int:
     else:
         analysis_dir = resolve_analysis_dir(args)
         bundle_dir = os.path.join(analysis_dir, "explorer")
-        if args.rebuild or not bundle_is_current(analysis_dir):
-            log.info("Explorer bundle missing or out of date; building it now (one-time cost).")
+        ctx = run_context(analysis_dir)
+        if args.rebuild or not bundle_is_current(analysis_dir, ctx["design_config"]):
+            log.info("Explorer bundle missing, out of date or built with another design; building it now.")
             build_explorer_bundle(analysis_dir, explorer_config=_load_explorer_config(args.explorer_config),
-                                  force=True, **run_context(analysis_dir))
+                                  force=True, **ctx)
     from explorer.app import create_app
     app = create_app(bundle_dir)
     from tools.explorer_launch import browser_url, default_host
@@ -261,7 +261,6 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("build-explorer", help="(Re)build the explorer bundle for an existing run")
     _add_run_id_args(p)
     p.add_argument("--explorer-config", help="Optional explorer.yml")
-    p.add_argument("--n-permutations", type=int, help="Permutations for agreement null distributions")
     p.add_argument("--force", action="store_true", help="Rebuild even if the bundle is current")
     p.add_argument("--log-file")
     p.add_argument("-v", "--verbose", action="store_true")

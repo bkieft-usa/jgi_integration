@@ -3,7 +3,6 @@ import sys
 import yaml
 import glob
 import pandas as pd
-import numpy as np
 import shutil
 from typing import Dict, Any, List, Optional, Tuple
 import platform
@@ -12,9 +11,8 @@ from datetime import datetime
 import tools.helpers as hlp
 import tools.preprocessing as prep
 import tools.metadata as md
-import tools.annotation_types as annot
+import tools.design as dz
 import logging
-import time
 import hashlib
 import json
 from pathlib import Path
@@ -26,6 +24,48 @@ if not log.handlers:
     handler.setFormatter(logging.Formatter(fmt))
     log.addHandler(handler)
     log.setLevel(logging.INFO)
+
+# Config keys that no longer exist. Ignoring them would silently change the analysis a config describes,
+# so a config that still sets one is refused with its replacement.
+_REMOVED_DATASET_KEYS = {
+    "replicate_handling": "removed: it filtered features on their within-group SD over the labels later tested, "
+                          "which biased the tests. Use normalization_parameters.outlier_filter (method: grubbs, "
+                          "params.alpha: 0.01), which removes features with one replicate departing from its "
+                          "replicate group without biasing the tests.",
+    "devariancing": "removed: a variance filter makes limma's p-values too small with few replicates, and the "
+                    "features grouped are already the most variable ones (analysis.feature_selection, "
+                    "params.max_features). Delete the devariancing block.",
+    "transformation_method": "removed: raw counts become voom log2-CPM and raw MS/proteomics values become log2 "
+                             "with non-detects set to 2/3 of the table minimum (normalization_parameters.imputation); nothing to choose.",
+    "pseudocount": "removed with transformation_method (log2-CPM uses a fixed offset of 0.5 counts).",
+}
+_REMOVED_ENRICHMENT_KEYS = {
+    "background": "removed: the background is every counting unit (one per compound) that carries at least one "
+                  "term of the type; very broad terms are limited with max_term_fraction.",
+}
+# Display-only keys of the removed enrich stage (its heatmaps). They never changed a test, so a config
+# that still sets them is accepted with a warning rather than refused.
+_OBSOLETE_ENRICHMENT_KEYS = ("alpha", "bipartite_only", "top_n", "rank_by", "trend_sort_by", "trend_collapse_by",
+                             "trend_agg", "selected_pathways", "label_max_chars", "trend_cmap", "missing_token")
+
+
+def obsolete_config_keys(config: Dict[str, Any]) -> List[str]:
+    """Keys of the removed enrich stage's heatmaps still present in a merged configuration."""
+    pe = (config.get('analysis') or {}).get('pathway_enrichment') or {}
+    return [f"analysis.pathway_enrichment.{k}" for k in _OBSOLETE_ENRICHMENT_KEYS if k in pe]
+
+
+def removed_config_keys(config: Dict[str, Any]) -> List[str]:
+    """Return one message per removed key still present in a merged configuration."""
+    found = []
+    for ds, ds_cfg in (config.get('datasets') or {}).items():
+        norm = (ds_cfg or {}).get('normalization_parameters') or {}
+        found += [f"datasets.{ds}.normalization_parameters.{k} ({msg})"
+                  for k, msg in _REMOVED_DATASET_KEYS.items() if k in norm]
+    pe = (config.get('analysis') or {}).get('pathway_enrichment') or {}
+    found += [f"analysis.pathway_enrichment.{k} ({msg})" for k, msg in _REMOVED_ENRICHMENT_KEYS.items() if k in pe]
+    return found
+
 
 class ConfigManager:
     """Manages configuration files with automatic hash-based tagging."""
@@ -243,11 +283,23 @@ class Project:
         self.overwrite = overwrite
         self.project_config = self.config['project']
         self.user_settings = self.config['user_settings']
+        removed = removed_config_keys(self.config)
+        if removed:
+            raise ValueError("The configuration sets keys that no longer exist; remove them:\n  - "
+                             + "\n  - ".join(removed))
+        obsolete = obsolete_config_keys(self.config)
+        if obsolete:
+            log.warning(f"No longer used: {', '.join(obsolete)}. The enrich stage was removed; the explorer "
+                        "computes enrichment. These keys can be deleted from analysis.yml.")
         self.PI_name = self.project_config['PI_name']
         self.proposal_ID = self.project_config['proposal_ID']
         self.data_types = self.project_config['dataset_list']
-        # Optional; when empty, every non-ID metadata column is used (see Analysis.metadata_variables)
-        self.study_variables = self.user_settings.get('variable_list') or []
+        # Optional experimental design for the metadata tests and plots (see tools/design.py); when
+        # absent, an additive model of every non-ID metadata column is used
+        self.design_config = self.user_settings.get('design') or None
+        if 'variable_list' in self.user_settings:
+            log.warning("user_settings.variable_list is no longer used. Describe the experiment in "
+                        "user_settings.design (factors, block, contrasts); see project_config_parameters_explained.md.")
         self.project_name = self.user_settings['project_name']
         self.output_dir = self.project_config['results_path']
         self.cache_dir = self.project_config['results_path'] + "/cache"
@@ -555,11 +607,13 @@ class Dataset(BaseDataHandler):
             'normalized_data': 'normalized_data.csv',
             'detected_mask': 'detected_mask.csv',
             'log_data': 'log_data.csv',
-            'devarianced_data': 'devarianced_data.csv',
-            'replicate_filtered_data': 'replicate_filtered_data.csv',
+            'effective_library_size': 'effective_library_size.csv',
+            'outlier_filtered_data': 'outlier_filtered_data.csv',
             'scaled_data': 'scaled_data.csv',
             'pca_grid': 'pca_grid.pdf',
-            'annotation_table': 'annotation_table.csv'
+            'annotation_table': 'annotation_table.csv',
+            'molecular_network': 'molecular_network.csv',   # mx: GNPS2 molecular network edges
+            'gene_coordinates': 'gene_coordinates.csv',     # tx/px: genome coordinates of every GFF gene
         }
         for attr, filename in manual_file_storage.items():
             setattr(self, f"_{attr}_filename", filename)
@@ -653,10 +707,16 @@ class Dataset(BaseDataHandler):
         log.info("Created attribute: filtered_data")
 
     def normalize_data(self, overwrite: bool = False, **kwargs) -> None:
-        """Sample normalization (raw only), mx/px imputation, and log transform into log_data."""
+        """Sample normalization (raw only) and log2 transform into log_data.
+
+        tx: voom log2-CPM (raw tx also writes ``effective_library_size.csv``); mx/px: log2 with
+        non-detects (zeros) set to 2/3 of the lowest detected value of their table. ``detected_mask.csv`` is 1 where observed, 0 where zero/filled.
+        """
         if self.check_and_load_attribute('log_data', self._log_data_filename, self.overwrite):
             self.check_and_load_attribute('normalized_data', self._normalized_data_filename, False)
             self.check_and_load_attribute('detected_mask', self._detected_mask_filename, False)
+            if self.data_type == 'tx' and self.input_state == 'raw':
+                self.check_and_load_attribute('effective_library_size', self._effective_library_size_filename, False)
             return
 
         report = self.get_input_report()
@@ -665,44 +725,34 @@ class Dataset(BaseDataHandler):
             self.data_type, self.input_state, report['detected_scale'], self.normalization_params,
         )
         self.normalized_data = result['normalized']
-        self.detected_mask = result['detected']
+        self.detected_mask = result['detected'].astype(int)
         self.log_data = result['log']
-        log.info(f"Created tables: {self._normalized_data_filename}, {self._detected_mask_filename}, {self._log_data_filename}")
-        log.info("Created attributes: normalized_data, detected_mask, log_data")
+        created = [self._normalized_data_filename, self._detected_mask_filename, self._log_data_filename]
+        if result['effective_library_size'] is not None:
+            self.effective_library_size = result['effective_library_size'].to_frame()
+            created.append(self._effective_library_size_filename)
+        log.info(f"Created tables: {', '.join(created)}")
+        log.info("Created attributes: " + ", ".join(os.path.splitext(f)[0] for f in created))
 
-    def devariance_data(self, overwrite: bool = False, **kwargs) -> None:
-        """Remove low-variance features on the log-scale matrix."""
-        if self.check_and_load_attribute('devarianced_data', self._devarianced_data_filename, self.overwrite):
+    def outlier_filter_data(self, overwrite: bool = False, **kwargs) -> None:
+        """Remove features with one replicate departing from its replicate group (link-table ``group``).
+
+        The result is the feature set of everything downstream: the integration and the explorer's tests."""
+        if self.check_and_load_attribute('outlier_filtered_data', self._outlier_filtered_data_filename, self.overwrite):
             return
 
-        report = self.get_input_report()
-        result = prep.run_devariance(
+        result = prep.run_outlier_filter(
             self._require('log_data', 'normalize_data()'),
-            report['detected_scale'], self.normalization_params, self.dataset_name,
+            self.normalization_params, self.sample_to_group,
+            detected=self.detected_mask if not self.detected_mask.empty else None,
+            dataset_name=self.dataset_name,
         )
         if result.empty:
-            log.error(f"Devariancing resulted in empty dataset for {self.dataset_name}. Please adjust devariancing parameters.")
+            log.error(f"Outlier filtering resulted in empty dataset for {self.dataset_name}. Please adjust outlier_filter parameters.")
             sys.exit(1)
-        self.devarianced_data = result
-        log.info(f"Created table: {self._devarianced_data_filename}")
-        log.info("Created attribute: devarianced_data")
-
-    def remove_low_replicable_features(self, overwrite: bool = False, **kwargs) -> None:
-        """Remove features with unreliable within-group log-scale SD."""
-        if self.check_and_load_attribute('replicate_filtered_data', self._replicate_filtered_data_filename, self.overwrite):
-            return
-
-        result = prep.run_replicate_filter(
-            self._require('devarianced_data', 'devariance_data()'),
-            self._require('detected_mask', 'normalize_data()'),
-            self.sample_to_group, self.normalization_params, self.dataset_name,
-        )
-        if result.empty:
-            log.error(f"Replicability filtering resulted in empty dataset for {self.dataset_name}. Please adjust replicability parameters.")
-            sys.exit(1)
-        self.replicate_filtered_data = result
-        log.info(f"Created table: {self._replicate_filtered_data_filename}")
-        log.info("Created attribute: replicate_filtered_data")
+        self.outlier_filtered_data = result
+        log.info(f"Created table: {self._outlier_filtered_data_filename}")
+        log.info("Created attribute: outlier_filtered_data")
 
     def scale_data(self, pairing: str, robust: bool = False, overwrite: bool = False, **kwargs) -> None:
         """Build the integration representation: sample z-scores (paired) or condition profiles (unpaired)."""
@@ -713,33 +763,13 @@ class Dataset(BaseDataHandler):
             return
 
         result = prep.represent(
-            self._require('replicate_filtered_data', 'remove_low_replicable_features()'),
+            self._require('outlier_filtered_data', 'outlier_filter_data()'),
             pairing, self.sample_to_group, robust=robust,
         )
         self.scaled_data = result
         log.info(f"Created table: {self._scaled_data_filename} "
                  f"({result.shape[0]} features x {result.shape[1]} {'samples' if pairing == 'paired' else 'conditions'})")
         log.info("Created attribute: scaled_data")
-
-    def plot_pca(self, overwrite: bool = False, analysis_outdir = None, show_plot = True, **kwargs) -> None:
-        """Hybrid: Class setup + external hlp.plot_pca function."""
-        log.info("Plotting individual PCAs and grid")
-        plot_subdir = "pca_plots"
-        plot_dir = os.path.join(self.output_dir, plot_subdir)
-        os.makedirs(plot_dir, exist_ok=True)
-
-        call_params = {
-            'data': {"linked": self.linked_data, "replicate_filtered": self.replicate_filtered_data},
-            'metadata': self._integrated_metadata,
-            'metadata_variables': self.project.study_variables,
-            'alpha': 0.75,
-            'output_dir': plot_dir,
-            'output_filename': self._pca_grid_filename,
-            'dataset_name': self.dataset_name,
-            'show_plot': show_plot
-        }
-        call_params.update(kwargs)
-        hlp.plot_pca(**call_params)
 
 # Set up properties for Dataset class
 manual_file_storage = {
@@ -749,11 +779,13 @@ manual_file_storage = {
     'normalized_data': 'normalized_data.csv',
     'detected_mask': 'detected_mask.csv',
     'log_data': 'log_data.csv',
-    'devarianced_data': 'devarianced_data.csv',
-    'replicate_filtered_data': 'replicate_filtered_data.csv',
+    'effective_library_size': 'effective_library_size.csv',
+    'outlier_filtered_data': 'outlier_filtered_data.csv',
     'scaled_data': 'scaled_data.csv',
     'pca_grid': 'pca_grid.pdf',
-    'annotation_table': 'annotation_table.csv'
+    'annotation_table': 'annotation_table.csv',
+    'molecular_network': 'molecular_network.csv',
+    'gene_coordinates': 'gene_coordinates.csv',
 }
 for attr, filename in manual_file_storage.items():
     setattr(Dataset, attr, Dataset._create_property(None, attr, f'_{attr}_filename'))
@@ -768,8 +800,18 @@ class MX(Dataset):
         self.polarity = hlp.normalize_mx_polarities(
             self.dataset_config.get("polarity")
         )
-        self.mode = "untargeted" # Currently only untargeted supported, not configurable
-        self.datatype = "peak-height" # Currently only peak-height supported, not configurable
+        # The method's result files sit in raw_data/<dataset_dir>/<method>/<chromatography>/...
+        self.method = prep.mx_method(self.dataset_config)
+        self.dataset_raw_dir = os.path.join(self.dataset_raw_dir, self.method)
+        if self.method == "everything_bagel":
+            self.blank_filter = hlp.blank_filter_settings(self.dataset_config.get('blank_filter'))
+        else:
+            self.blank_filter = None
+            if self.dataset_config.get('blank_filter') is not None:
+                log.info("datasets.mx.blank_filter is ignored for method 'standard': JGI standard tables "
+                         "arrive already filtered against the extraction controls.")
+        log.info(f"MX method: {self.method} ({prep.MX_METHOD_QUANTITY[self.method]}), "
+                 f"input folder {self.dataset_raw_dir}")
         if 'metabolite_fraction' in self.dataset_config:
             self.metabolite_fraction = self.dataset_config['metabolite_fraction']
             log.info(f"Using only metabolite fraction '{self.metabolite_fraction}' for MX dataset.")
@@ -783,8 +825,22 @@ class MX(Dataset):
                 "datasets.mx.annotation_columns in data_processing.yml."
             )
         self.inchikey_col = ann_cols['inchikey_col']
+        self.library_filter = hlp.library_filter_settings(self.dataset_config.get('library_filter'))
+        self.compound_matching = hlp.compound_matching_settings(self.dataset_config.get('compound_matching'))
         self._get_raw_data(overwrite=self.overwrite)
         self._generate_annotation_table(overwrite=self.overwrite)
+        self._generate_molecular_network()
+
+    def _generate_molecular_network(self) -> None:
+        """GNPS2 molecular-network edges between the dataset's features (``hlp.read_mx_network``);
+        an empty table when no network file was supplied."""
+        log.info("Reading the Molecular Network (MX)")
+        if self.check_and_load_attribute('molecular_network', self._molecular_network_filename, self.overwrite):
+            log.info(f"\tMolecular network with {len(self.molecular_network)} edges.")
+            return
+        self.molecular_network = hlp.read_mx_network(self.dataset_raw_dir, self.chromatography, self.polarity,
+                                                     self.method, feature_ids=self.annotation_table.index)
+        log.info(f"Created table: {self._molecular_network_filename} ({len(self.molecular_network)} edges)")
 
     def _get_raw_data(self, overwrite: bool = False) -> None:
         log.info("Getting Raw Data (MX)")
@@ -798,7 +854,8 @@ class MX(Dataset):
             output_filename=self._raw_data_filename,
             chromatography=self.chromatography,
             polarity=self.polarity,
-            datatype=self.datatype,
+            method=self.method,
+            blank_filter=self.blank_filter,
         )
         if result is None or result.empty:
             raise FileNotFoundError(
@@ -826,6 +883,10 @@ class MX(Dataset):
             'output_filename': self._annotation_table_filename,
             'inchikey_col': self.inchikey_col,
             'chromatography': self.chromatography,
+            'library_filter': self.library_filter,
+            'compound_matching': self.compound_matching,
+            'method': self.method,
+            'blank_filter': self.blank_filter,
         }
 
         result = hlp.generate_mx_annotation_table(**call_params)
@@ -836,7 +897,22 @@ class MX(Dataset):
         log.info(f"Created table: {self._annotation_table_filename}")
         log.info("Created attribute: annotation_table")
 
-class TX(Dataset):
+class _GeneCoordinates:
+    """tx/px: genome coordinates of every GFF gene (genome context in the explorer)."""
+
+    def _generate_gene_coordinates(self) -> None:
+        log.info(f"Generating Gene Coordinates ({self.dataset_name.upper()})")
+        if self.check_and_load_attribute('gene_coordinates', self._gene_coordinates_filename, self.overwrite):
+            log.info(f"\tGene coordinates of {len(self.gene_coordinates)} genes.")
+            return
+        self.gene_coordinates = hlp.gene_coordinates(self.gff_table, self.gff_quant_id or self.identifier_column,
+                                                     self.dataset_name, self.annotation_table)
+        if self.gene_coordinates.empty:
+            log.info(f"No GFF genes: {self.dataset_name} features get no genome context.")
+        log.info(f"Created table: {self._gene_coordinates_filename} ({len(self.gene_coordinates)} genes)")
+
+
+class TX(_GeneCoordinates, Dataset):
     """Transcriptomics dataset with specific configuration."""
     def __init__(self, project: Project, overwrite: bool = False):
         super().__init__("tx", project, overwrite)
@@ -846,86 +922,19 @@ class TX(Dataset):
         self.gff_annot_id = self.dataset_config.get('gff_annot_id', None)
         self.gff_feature_type = self.dataset_config.get('gff_feature_type', None) or None
         ann_cols = self.dataset_config.get('annotation_columns', {})
-        if not ann_cols or 'ec_number_col' not in ann_cols or 'kegg_id_col' not in ann_cols:
+        if not ann_cols or not ann_cols.get('ec_number_col'):
             raise ValueError(
-                "TX dataset config is missing required 'annotation_columns' keys: "
-                "'ec_number_col' and 'kegg_id_col' must both be specified under "
-                "datasets.tx.annotation_columns in data_processing.yml."
+                "TX dataset config is missing the required 'annotation_columns.ec_number_col' key "
+                "under datasets.tx in data_processing.yml (kegg_id_col is optional)."
             )
         self.ec_number_col = ann_cols['ec_number_col']
-        self.kegg_id_col = ann_cols['kegg_id_col']
+        self.kegg_id_col = ann_cols.get('kegg_id_col') or None
         self.ec_delimiter = ann_cols.get('ec_delimiter', ',')
         self.kegg_id_delimiter = ann_cols.get('kegg_id_delimiter', ',')
-        self.gff_table: Optional[pd.DataFrame] = None
         self._get_raw_data(overwrite=self.overwrite)
-        self.load_gff()
+        self.gff_table = hlp.read_gff(self.dataset_raw_dir, self.gff_feature_type, self.dataset_name.upper())
         self._generate_annotation_table(overwrite=self.overwrite)
-
-    def load_gff(self) -> pd.DataFrame:
-        """
-        Parse the GFF3 file found in ``dataset_raw_dir`` into a flat
-        ``pd.DataFrame`` and store it as ``self.gff_table``.
-
-        Each non-comment, non-empty line is parsed into the nine standard GFF3
-        columns::
-
-            seqname, source, feature, start, end, score, strand, frame, attributes
-
-        If ``gff_feature_type`` is set in the dataset config (e.g. ``"CDS"``)
-        only rows whose ``feature`` column (column 3) matches that string are
-        kept.  Pass ``None`` / leave the config key blank to retain all rows.
-
-        The resulting DataFrame is stored as ``self.gff_table`` and also
-        returned so callers can inspect it directly.  If no GFF3 file is found
-        the attribute is set to an empty DataFrame and a warning is logged.
-
-        Returns:
-            pd.DataFrame: Flat GFF3 table (filtered by feature type when
-                ``gff_feature_type`` is configured).
-        """
-        import glob as _glob
-
-        gff_files = _glob.glob(os.path.join(self.dataset_raw_dir, "*.gff3"))
-        if not gff_files:
-            log.warning(
-                f"TX.load_gff: no *.gff3 file found in {self.dataset_raw_dir}. "
-                "gff_table will be empty."
-            )
-            self.gff_table = pd.DataFrame(
-                columns=["seqname", "source", "feature", "start", "end",
-                         "score", "strand", "frame", "attributes"]
-            )
-            return self.gff_table
-
-        gff_file = gff_files[0]
-        log.info(f"TX.load_gff: parsing {os.path.basename(gff_file)}")
-
-        _GFF_COLS = ["seqname", "source", "feature", "start", "end",
-                     "score", "strand", "frame", "attributes"]
-        rows = []
-        with open(gff_file, "r") as fh:
-            for line in fh:
-                if line.startswith("#") or not line.strip():
-                    continue
-                fields = line.rstrip("\n").split("\t")
-                if len(fields) < 9:
-                    continue
-                rows.append(fields[:9])
-
-        gff_df = pd.DataFrame(rows, columns=_GFF_COLS)
-
-        if self.gff_feature_type:
-            before = len(gff_df)
-            gff_df = gff_df[gff_df["feature"] == self.gff_feature_type].reset_index(drop=True)
-            log.info(
-                f"TX.load_gff: filtered to feature_type='{self.gff_feature_type}': "
-                f"{len(gff_df)} / {before} rows retained."
-            )
-        else:
-            log.info(f"TX.load_gff: no feature_type filter — {len(gff_df)} rows loaded.")
-
-        self.gff_table = gff_df
-        return self.gff_table
+        self._generate_gene_coordinates()
 
     def _get_raw_data(self, overwrite: bool = False) -> None:
         log.info("Getting Raw Data (TX)")
@@ -992,7 +1001,7 @@ class TX(Dataset):
         log.info(f"Created table: {self._annotation_table_filename}")
         log.info("Created attribute: annotation_table")
 
-class PX(Dataset):
+class PX(_GeneCoordinates, Dataset):
     """Proteomics (peak-height) dataset; same layout as MX data and same annotation files/formats as TX."""
     def __init__(self, project: Project, overwrite: bool = False):
         super().__init__("px", project, overwrite)
@@ -1001,86 +1010,19 @@ class PX(Dataset):
         self.gff_annot_id = self.dataset_config.get('gff_annot_id', None)
         self.gff_feature_type = self.dataset_config.get('gff_feature_type', None) or None
         ann_cols = self.dataset_config.get('annotation_columns', {})
-        if not ann_cols or 'ec_number_col' not in ann_cols or 'kegg_id_col' not in ann_cols:
+        if not ann_cols or not ann_cols.get('ec_number_col'):
             raise ValueError(
-                "PX dataset config is missing required 'annotation_columns' keys: "
-                "'ec_number_col' and 'kegg_id_col' must both be specified under "
-                "datasets.px.annotation_columns in data_processing.yml."
+                "PX dataset config is missing the required 'annotation_columns.ec_number_col' key "
+                "under datasets.px in data_processing.yml (kegg_id_col is optional)."
             )
         self.ec_number_col = ann_cols['ec_number_col']
-        self.kegg_id_col = ann_cols['kegg_id_col']
+        self.kegg_id_col = ann_cols.get('kegg_id_col') or None
         self.ec_delimiter = ann_cols.get('ec_delimiter', ',')
         self.kegg_id_delimiter = ann_cols.get('kegg_id_delimiter', ',')
-        self.gff_table: Optional[pd.DataFrame] = None
         self._get_raw_data(overwrite=self.overwrite)
-        self.load_gff()
+        self.gff_table = hlp.read_gff(self.dataset_raw_dir, self.gff_feature_type, self.dataset_name.upper())
         self._generate_annotation_table(overwrite=self.overwrite)
-
-    def load_gff(self) -> pd.DataFrame:
-        """
-        Parse the GFF3 file found in ``dataset_raw_dir`` into a flat
-        ``pd.DataFrame`` and store it as ``self.gff_table``.
-
-        Each non-comment, non-empty line is parsed into the nine standard GFF3
-        columns::
-
-            seqname, source, feature, start, end, score, strand, frame, attributes
-
-        If ``gff_feature_type`` is set in the dataset config (e.g. ``"CDS"``)
-        only rows whose ``feature`` column (column 3) matches that string are
-        kept.  Pass ``None`` / leave the config key blank to retain all rows.
-
-        The resulting DataFrame is stored as ``self.gff_table`` and also
-        returned so callers can inspect it directly.  If no GFF3 file is found
-        the attribute is set to an empty DataFrame and a warning is logged.
-
-        Returns:
-            pd.DataFrame: Flat GFF3 table (filtered by feature type when
-                ``gff_feature_type`` is configured).
-        """
-        import glob as _glob
-
-        gff_files = _glob.glob(os.path.join(self.dataset_raw_dir, "*.gff3"))
-        if not gff_files:
-            log.warning(
-                f"PX.load_gff: no *.gff3 file found in {self.dataset_raw_dir}. "
-                "gff_table will be empty."
-            )
-            self.gff_table = pd.DataFrame(
-                columns=["seqname", "source", "feature", "start", "end",
-                         "score", "strand", "frame", "attributes"]
-            )
-            return self.gff_table
-
-        gff_file = gff_files[0]
-        log.info(f"PX.load_gff: parsing {os.path.basename(gff_file)}")
-
-        _GFF_COLS = ["seqname", "source", "feature", "start", "end",
-                     "score", "strand", "frame", "attributes"]
-        rows = []
-        with open(gff_file, "r") as fh:
-            for line in fh:
-                if line.startswith("#") or not line.strip():
-                    continue
-                fields = line.rstrip("\n").split("\t")
-                if len(fields) < 9:
-                    continue
-                rows.append(fields[:9])
-
-        gff_df = pd.DataFrame(rows, columns=_GFF_COLS)
-
-        if self.gff_feature_type:
-            before = len(gff_df)
-            gff_df = gff_df[gff_df["feature"] == self.gff_feature_type].reset_index(drop=True)
-            log.info(
-                f"PX.load_gff: filtered to feature_type='{self.gff_feature_type}': "
-                f"{len(gff_df)} / {before} rows retained."
-            )
-        else:
-            log.info(f"PX.load_gff: no feature_type filter — {len(gff_df)} rows loaded.")
-
-        self.gff_table = gff_df
-        return self.gff_table
+        self._generate_gene_coordinates()
 
     def _get_raw_data(self, overwrite: bool = False) -> None:
         log.info("Getting Raw Data (PX)")
@@ -1172,6 +1114,7 @@ class Analysis(BaseDataHandler):
         if not self.link_table_path:
             raise ValueError("project.link_table must point to the link_table.csv file.")
         self.integrated_metadata = hlp.load_link_table(self.link_table_path)
+        self._validate_design()
 
         # Propagate the link table to each dataset so sample_to_group works.
         for ds in self.datasets:
@@ -1202,16 +1145,34 @@ class Analysis(BaseDataHandler):
         """
         return self.analysis_config
 
+    def _validate_design(self) -> None:
+        """Stop at the start of a run, not at the explorer stage, when user_settings.design does not
+        fit the link table (unknown columns or levels, bad contrast syntax, no residual df)."""
+        cfg = self.project.design_config
+        if not cfg:
+            return
+        meta = self.integrated_metadata.drop_duplicates('unique_group').set_index('unique_group', drop=False)
+        meta.index = meta.index.astype(str)
+        meta.index.name = None
+        try:
+            spec = dz.spec_from_config(cfg, meta, self.project.data_types)
+            model = dz.build_model(spec, meta, meta.index)
+        except ValueError as exc:
+            raise ValueError(f"user_settings.design in project.yml: {exc}") from exc
+        log.info(f"Design: {model.spec.formula()}; {len(model.comparisons)} comparisons"
+                 + (f"; not estimable: {model.skipped}" if model.skipped else ""))
+
     @property
     def dataset_names(self) -> List[str]:
         return [ds.dataset_name for ds in self.datasets] or list(self.project.data_types)
 
     @property
     def metadata_variables(self) -> List[str]:
-        """Study variables: ``user_settings.variable_list`` if given, else every non-ID
-        metadata column (including ``group``)."""
-        return md.infer_metadata_variables(self.integrated_metadata, self.dataset_names,
-                                           requested=self.project.study_variables)
+        """Variables for plots: ``user_settings.design.factors`` if a design is given, else every
+        non-ID metadata column (including ``group``)."""
+        factors = (self.project.design_config or {}).get('factors')
+        factors = [factors] if isinstance(factors, str) else list(factors or [])
+        return md.infer_metadata_variables(self.integrated_metadata, self.dataset_names, requested=factors)
 
     @property
     def integration_mode(self) -> str:
@@ -1315,19 +1276,19 @@ class Analysis(BaseDataHandler):
             log.info(f"Filtering {ds.dataset_name} dataset...")
             ds.filter_data(overwrite=self.overwrite, **kwargs)
 
-    def devariance_all_datasets(self, overwrite: bool = False, **kwargs) -> None:
-        """Apply devariancing to all datasets in the analysis."""
-        log.info("Devariancing Data")
-        for ds in self.datasets:
-            log.info(f"Devariancing {ds.dataset_name} dataset...")
-            ds.devariance_data(overwrite=self.overwrite, **kwargs)
-
     def normalize_all_datasets(self, overwrite: bool = False, **kwargs) -> None:
-        """Sample-normalize, impute (mx/px) and log-transform all datasets."""
+        """Sample-normalize and log-transform all datasets (tx: log2-CPM; mx/px: log2, non-detects at 2/3 of the table minimum)."""
         log.info("Normalizing and Transforming Data")
         for ds in self.datasets:
             log.info(f"Normalizing {ds.dataset_name} dataset (input_state='{ds.input_state}')...")
             ds.normalize_data(overwrite=self.overwrite, **kwargs)
+
+    def outlier_filter_all_datasets(self, overwrite: bool = False, **kwargs) -> None:
+        """Remove single-sample-driven features from all datasets in the analysis."""
+        log.info("Removing Features With Inconsistent Replicates")
+        for ds in self.datasets:
+            log.info(f"Outlier filtering {ds.dataset_name} dataset (output: outlier_filtered_data)...")
+            ds.outlier_filter_data(overwrite=self.overwrite, **kwargs)
 
     def scale_all_datasets(
         self,
@@ -1336,7 +1297,7 @@ class Analysis(BaseDataHandler):
         **kwargs,
     ) -> None:
         """
-        Build each dataset's integration representation from its log-scale filtered matrix.
+        Build each dataset's integration representation from its log-scale ``outlier_filtered_data``.
 
         * **paired** — per-feature z-score across samples (``ds.scaled_data``: features x samples).
         * **unpaired** — per-condition medians on the log scale, z-scored across conditions
@@ -1353,24 +1314,6 @@ class Analysis(BaseDataHandler):
                 overwrite=overwrite or self.overwrite,
                 **kwargs,
             )
-
-    def replicability_test_all_datasets(self, overwrite: bool = False, **kwargs) -> None:
-        """Remove low replicable features from all datasets in the analysis."""
-        log.info("Removing Unreplicable Features")
-        for ds in self.datasets:
-            log.info(f"Filtering outlier replicates from {ds.dataset_name} dataset (output: replicate_filtered_data)...")
-            ds.remove_low_replicable_features(overwrite=self.overwrite, **kwargs)
-
-    def plot_pca_all_datasets(self, overwrite: bool = False, show_plot: bool = True, **kwargs) -> None:
-        """Plot PCA for all datasets in the analysis."""
-        log.info("Plotting Individual PCAs and Grid")
-        for ds in self.datasets:
-            log.info(f"Plotting PCA for {ds.dataset_name} dataset...")
-            ds.plot_pca(overwrite=self.overwrite,
-                        analysis_outdir=self.output_dir,
-                        show_plot=show_plot,
-                        metadata_variables=self.metadata_variables,
-                        **kwargs)
 
     def link_data(self, overlap_only: bool = True, overwrite: bool = False) -> None:
         """Rename raw_data columns using the link table and store as linked_data."""
@@ -1506,11 +1449,12 @@ class Analysis(BaseDataHandler):
             return
 
         annotation_df = hlp.annotate_integrated_features(
-            integrated_data=self.integrated_data,
+            integrated_data=pd.DataFrame(index=self._tested_feature_index()),
             datasets=self.datasets,
             output_dir=self.output_dir,
             cache_dir=self.project.cache_dir,
             output_filename=self._feature_annotation_table_filename,
+            annotation_config=self.analysis_parameters.get('annotation'),
         )
 
         if annotation_df.empty:
@@ -1520,29 +1464,6 @@ class Analysis(BaseDataHandler):
         log.info(f"Created an annotated integrated features table with {self.feature_annotation_table.shape[0]} entries ({len(self.feature_annotation_table['feature_id'].unique())} unique features) and {self.feature_annotation_table.shape[1]} samples.")
         log.info(f"Created table: {self._feature_annotation_table_filename}")
         log.info("Created attribute: feature_annotation_table")
-
-    def plot_individual_feature(self, feature_id: str, metadata_cat: str = 'group', save_plot: bool = True) -> None:
-        """Plot individual feature abundance by metadata."""
-        hlp.plot_feature_abundance_by_metadata(
-            data=self.integrated_data,
-            metadata=self._metadata_for_integrated_data(),
-            feature=feature_id,
-            metadata_group=metadata_cat,
-            output_dir=self.output_dir,
-            save_plot=save_plot
-        )
-
-    def plot_submodule_avg_abundance(self, submodule_name: str, metadata_cat: str = 'group', save_plot: bool = True) -> None:
-        """Plot average abundance of features in submodules across metadata groups."""
-        hlp.plot_submodule_abundance_by_metadata(
-            data=self.integrated_data_selected,
-            metadata=self._metadata_for_integrated_data(),
-            node_table=self.feature_network_node_table,
-            submodule_name=submodule_name,
-            metadata_group=metadata_cat,
-            output_dir=self.output_dir,
-            save_plot=save_plot
-        )
 
     def perform_feature_selection(self, overwrite: bool = False, **kwargs) -> None:
         """Hybrid: Class parameter setup + external hlp.perform_feature_selection function."""
@@ -1572,22 +1493,6 @@ class Analysis(BaseDataHandler):
         log.info(f"Created table: {self._integrated_data_selected_filename}")
         log.info("Created attribute: integrated_data_selected")
 
-    def run_full_network_analyzer(self, overwrite: bool = False, **kwargs) -> None:
-        grouping_params = self.analysis_parameters.get('feature_grouping', {}).get('params', {})
-        output_dir = os.path.join(self.output_dir, "network_analyzer_results")
-        results = hlp.compare_network_topologies(
-            integrated_data=self.integrated_data_selected,
-            feature_prefixes=[ds.dataset_name + "_" for ds in self.datasets],
-            correlation_params=grouping_params,
-            network_params=grouping_params,
-            annotation_input=self.feature_annotation_table,
-            output_dir=output_dir,
-            overwrite=overwrite,
-            plot_interactive=grouping_params.get('show_network_plot', False),
-        )
-
-        return results
-
     def calculate_correlated_features(self, overwrite: bool = False, **kwargs) -> None:
         """Hybrid: Class validation + external hlp.calculate_correlated_features function."""
         log.info("Calculating Correlated Features")
@@ -1614,8 +1519,7 @@ class Analysis(BaseDataHandler):
             'keep_negative': correlation_params.get('keep_negative', False),
             'block_size': correlation_params.get('block_size', 500),
             'n_jobs': correlation_params.get('cores', -1),
-            'corr_mode': correlation_params.get('corr_mode', 'bipartite'),
-            'calculate_r2': True
+            'corr_mode': correlation_params.get('corr_mode', 'full'),
         }
         call_params.update(kwargs)
 
@@ -1722,7 +1626,7 @@ class Analysis(BaseDataHandler):
           Builds a soft-thresholded adjacency matrix, computes the Topological
           Overlap Matrix (TOM), clusters features, and detects modules.  Writes
           full WGCNA diagnostic outputs (soft-threshold plot, dendrogram,
-          module eigengenes, kME, kIN, module-trait heatmap, GS vs MM plots)
+          module eigengenes, kME, kIN)
           to ``<output_dir>/wgcna_results/``.
 
         All methods write a node table (``feature_network_node_table``) with a
@@ -1745,110 +1649,41 @@ class Analysis(BaseDataHandler):
 
         self.group_features_step(overwrite=overwrite, **kwargs)
 
-    def _normalized_abundance_for_trends(self) -> pd.DataFrame:
-        """Concatenate each dataset's linear-scale ``normalized_data`` (features x samples),
-        with feature IDs prefixed by dataset name to match the integrated feature IDs."""
-        frames = []
+    def _tested_feature_index(self) -> pd.Index:
+        """Integrated features plus every feature of each dataset's ``log_data`` (the features the
+        explorer tests against the design), with dataset-prefixed IDs."""
+        ids = pd.Index(self.integrated_data.index.astype(str))
+        means = self._mean_log_abundance()
+        return ids.append(pd.Index(means.index).difference(ids))
+
+    def _mean_log_abundance(self) -> pd.Series:
+        """Mean log2 abundance per feature (prefixed IDs); breaks ties between compound representatives."""
+        parts = []
         for ds in self.datasets:
-            ds.check_and_load_attribute('normalized_data', ds._normalized_data_filename, False)
-            df = getattr(ds, 'normalized_data', None)
+            ds.check_and_load_attribute('log_data', ds._log_data_filename, False)
+            df = getattr(ds, 'log_data', None)
             if df is None or df.empty:
-                raise RuntimeError(
-                    f"Dataset '{ds.dataset_name}' has no normalized_data. Run normalize_data() first."
-                )
-            df = df.copy()
-            if not df.index.astype(str).str.startswith(f"{ds.dataset_name}_").all():
-                df.index = [f"{ds.dataset_name}_{idx}" for idx in df.index]
-            df.columns = df.columns.astype(str)
-            frames.append(df)
-        return pd.concat(frames, axis=0, join='outer')
-
-    def _sample_metadata_for_trends(self) -> pd.DataFrame:
-        """Link-table metadata with one row per sample, indexed by ``unique_group``
-        (the sample column names of ``normalized_data``)."""
-        metadata = self.integrated_metadata.reset_index(drop=True)
-        if "unique_group" not in metadata.columns:
-            raise ValueError("Integrated metadata is missing required column 'unique_group'.")
-        metadata["unique_group"] = metadata["unique_group"].astype(str)
-        metadata = metadata.drop_duplicates("unique_group").set_index("unique_group", drop=False)
-        metadata.index.name = None
-        return metadata
-
-    def annotation_types(self) -> List["annot.AnnType"]:
-        """Every knowledge-driven annotation type present in ``feature_annotation_table``."""
-        return annot.detect_annotation_types(self.feature_annotation_table, self.dataset_names,
-                                             self.datasets_config)
-
-    def enrich_all(self, overwrite: bool = False, **override_kwargs) -> Dict[str, pd.DataFrame]:
-        """
-        Compare data-driven feature groups against **every** knowledge-driven annotation type.
-
-        For each annotation type (KEGG pathway/module/reaction, ModelSEED pathway, KO, COG,
-        EC, BRITE, ClassyFire/NPClassifier classes, ...), runs the one-sided hypergeometric
-        test (BH-corrected) of every term in every group, then writes heatmaps with trend
-        tracks. Settings come from ``analysis.pathway_enrichment``; ``bipartite_only`` is
-        only applied to cross-omic types (it would empty single-data-type annotations).
-
-        Outputs (``<analysis_dir>/enrichment/``):
-            ``annotation_types.json``     - detected annotation types and how they are parsed
-            ``annotations_long.csv``      - feature_id, ann_type, term_id, term_name
-            ``enrichment_long.csv``       - every tested (ann_type, term, group) pair
-            ``<ann_type>/``               - full_*_matrix.csv, trend values, heatmaps
-        """
-        if self.feature_network_node_table is None or self.feature_network_node_table.empty:
-            raise RuntimeError("feature_network_node_table is empty. Run analysis.group_features() first.")
-        enrich_dir = os.path.join(self.output_dir, "enrichment")
-        long_path = os.path.join(enrich_dir, "enrichment_long.csv")
-        if os.path.exists(long_path) and not (overwrite or self.overwrite):
-            log.info(f"Enrichment results already exist at {enrich_dir}. Loaded from disk.")
-            return {"enrichment_long": pd.read_csv(long_path)}
-        os.makedirs(enrich_dir, exist_ok=True)
-
-        pe = dict(self.analysis_parameters.get('pathway_enrichment', {}) or {})
-        pe.update(override_kwargs)
-        ann_types = self.annotation_types()
-        log.info(f"Enriching groups against {len(ann_types)} annotation types: {[a.key for a in ann_types]}")
-        long_df = annot.explode_all(self.feature_annotation_table, ann_types)
-        long_df.to_csv(os.path.join(enrich_dir, "annotations_long.csv"), index=False)
-        with open(os.path.join(enrich_dir, "annotation_types.json"), "w") as fh:
-            json.dump(annot.ann_types_summary(ann_types), fh, indent=2)
-
-        nodes = self.feature_network_node_table[['group']].copy()
-        nodes.index = nodes.index.astype(str)
-        abundance = self._normalized_abundance_for_trends()
-        sample_meta = self._sample_metadata_for_trends()
-
-        frames = []
-        for a in ann_types:
-            node_df = nodes.join(annot.to_wide_term_columns(long_df, a, nodes.index))
-            pe_a = {**pe, 'pathway_col': a.key,
-                    'bipartite_only': bool(pe.get('bipartite_only')) and a.dtype_scope is None,
-                    'exclude_nopathway': False}
-            out_dir = os.path.join(enrich_dir, a.key)
-            try:
-                # Results are written to out_dir; the returned figures/matrices are not kept, since
-                # holding every type's figures in memory grows by ~0.5 GB per annotation type.
-                hlp.compare_groups_to_pathways(node_table=node_df, abundance_df=abundance,
-                                               metadata_df=sample_meta, output_dir=out_dir, pe=pe_a)
-            except Exception as exc:  # one sparse annotation type must not abort the run
-                log.warning(f"Enrichment skipped for '{a.key}': {exc}")
                 continue
-            finally:
-                hlp.plt.close('all')
-                del node_df
-            frames.append(pd.read_csv(os.path.join(out_dir, "enrichment_long.csv")))
+            m = df.mean(axis=1)
+            m.index = [i if i.startswith(f"{ds.dataset_name}_") else f"{ds.dataset_name}_{i}"
+                       for i in m.index.astype(str)]
+            parts.append(m)
+        return pd.concat(parts) if parts else pd.Series(dtype=float)
 
-        enrichment_long = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
-        enrichment_long.to_csv(long_path, index=False)
-        log.info(f"Created table: {long_path} ({len(enrichment_long)} tested term/group pairs)")
-        return {"enrichment_long": enrichment_long}
+    def latent_factors(self, overwrite: bool = False) -> dict:
+        """Fit MOFA+ shared latent factors (``<analysis_dir>/latent_factors/``; label-free)."""
+        from tools import latent_factors as lf
+        return lf.run_stage(self.output_dir, {ds.dataset_name: ds.output_dir for ds in self.datasets},
+                            self.replicate_pairing, self.analysis_parameters.get('latent_factors'),
+                            overwrite=overwrite or self.overwrite)
 
     def build_explorer(self, explorer_config: Optional[dict] = None, force: bool = False) -> str:
         """Precompute the explorer bundle (``<analysis_dir>/explorer/``) for the Dash app."""
         from tools.explorer_bundle.build import build_explorer_bundle
         return build_explorer_bundle(self.output_dir, explorer_config=explorer_config,
                                      dataset_names=self.dataset_names,
-                                     requested_variables=self.project.study_variables,
+                                     design_config=self.project.design_config,
+                                     enrichment_config=self.analysis_parameters.get('pathway_enrichment'),
                                      datasets_config=self.datasets_config,
                                      run_info={
                                          "project_name": self.project.project_name,

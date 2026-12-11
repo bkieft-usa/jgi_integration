@@ -1,51 +1,70 @@
-"""Feature-metadata associations: which features, groups, or terms differ across a metadata variable."""
+"""Feature-metadata associations: which features, groups, or terms respond to the experimental design."""
 from __future__ import annotations
 
 from urllib.parse import parse_qs
 
+import dash_bootstrap_components as dbc
 from dash import Input, Output, State, html, no_update
 
 from explorer import components as ui
 from explorer import figures as fg
 from explorer import theme as th
+from explorer.data import JOINT, SET_TEST_OF, contrast_label, reverse_label
+from tools.design import INTERACTION_SEP
 
 ENTITIES = [{"label": "Features", "value": "feature"}, {"label": "Data-driven groups", "value": "group"},
             {"label": "Knowledge-driven groups", "value": "term"}]
-ALL_LEVELS = "__all__"
 HELP = {
-    "feature": "Each feature is tested on its log-transformed abundance with a moderated linear model (limma-style). "
-               "Pairwise effect = difference in mean log abundance, first level minus second (log2 fold change for "
-               "metabolites; approximately log2 for transcripts on the variance-stabilised scale).",
-    "group": "Each data-driven group is summarized by its eigengene (the first principal component of its members' "
-             "z-scores) and tested with the same model. Effect is in eigengene units (standard deviations).",
-    "term": "Each knowledge-driven group (an annotation term such as a pathway, KO or compound class) with at least "
-            "3 features is summarized by its eigengene, exactly like a data-driven group, and tested with the same "
-            "model. Use this to find pathways that change along an experimental axis.",
+    "feature": "Each feature is tested on its per-sample log2 abundance with a linear model of the experimental design "
+               "(limma; moderated t for one comparison, moderated F for several). Effect = log2 fold change of a "
+               "level over the reference level (pH9 vs pH7 = pH9 minus pH7) between estimated marginal means: the "
+               "level means predicted by the model, averaged over the other factors, so each comparison is adjusted "
+               "for them. padj: BH within the comparison and data type.",
+    "group": "Each data-driven group is tested once per comparison as a set of features with fry on the same model "
+             "(self-contained: do the members move together, up or down?). A group spanning data types is tested "
+             "jointly across them in paired runs; otherwise in each data type. Effect = mean member log2 FC.",
+    "term": "Each knowledge-driven group (an annotation term such as a pathway, KO or compound class) is tested once "
+            "per comparison with camera on the same model (competitive: do its features respond more than the other "
+            "features of their data type, allowing for a small correlation among members?). A term spanning data "
+            "types is tested jointly across them in paired runs; otherwise in each data type. Effect = mean member "
+            "log2 FC.",
+    "factor": "Each shared latent factor (MOFA+, see the Latent Factors tab) is tested on its per-sample scores: one "
+              "generalized least squares fit of the design per factor, with the factor's own within-block "
+              "correlation, and ordinary t / F tests whose degrees of freedom count blocks for comparisons between "
+              "blocks (between-within df). BH across factors within each comparison. Effect = difference in "
+              "estimated marginal mean factor score.",
 }
+SET_ENTITIES = ("group", "term")
+
+
+def _entities(b):
+    return ENTITIES + ([{"label": "Latent factors", "value": "factor"}] if b.factors_available else [])
 
 
 def layout(b, params):
     entity = params.get("entity", "feature")
+    if entity not in {e["value"] for e in _entities(b)}:
+        entity = "feature"
     variable = params.get("variable", b.variables[0] if b.variables else None)
     at_opts = [{"label": a["label"], "value": a["key"]} for a in b.ann_types]
     return html.Div([
         ui.page_header("Feature-Metadata Associations",
-                       "Pick a metadata variable and a comparison to list the features, data-driven groups, or "
-                       "knowledge-driven terms that differ significantly. Click a point or a row to open it."),
+                       "Pick a design variable and a comparison to list the features, data-driven groups, or "
+                       "knowledge-driven terms that respond significantly. Click a point or a row to open it."),
+        html.Div(_model_header(b), className="mb-2"),
         html.Div([
-            ui.labeled("Test", ui.dropdown("as-entity", ENTITIES, entity, style={"minWidth": "210px"})),
-            ui.labeled("Metadata variable", ui.dropdown("as-variable", b.variable_options(), variable,
-                                                        style={"minWidth": "220px"})),
-            html.Div(ui.labeled("Compare", ui.dropdown("as-a", [], None, style={"minWidth": "220px"})),
-                     id="as-a-wrap"),
-            html.Div(ui.labeled("against", ui.dropdown("as-b", [], None, style={"minWidth": "220px"})),
-                     id="as-b-wrap"),
+            ui.labeled("Test", ui.dropdown("as-entity", _entities(b), entity, style={"minWidth": "210px"})),
+            ui.labeled("Design variable", ui.dropdown("as-variable", b.variable_options(), variable,
+                                                      style={"minWidth": "220px"})),
+            ui.labeled("Comparison", ui.dropdown("as-cmp", [], None, style={"minWidth": "300px"})),
+            html.Div(dbc.Switch(id="as-flip", label="Reverse direction", value=params.get("flip") == "1",
+                                className="mb-1 small"), id="as-flip-wrap"),
             html.Div(ui.labeled("Annotation type", ui.dropdown("as-anntype", at_opts,
                                                                params.get("ann_type", at_opts[0]["value"] if at_opts else None),
                                                                style={"minWidth": "220px"})), id="as-anntype-wrap"),
-            html.Div(ui.labeled("Data type", ui.dropdown("as-dtype", [{"label": "All", "value": "all"}] +
-                                                         [{"label": th.DTYPE_LABEL.get(d, d), "value": d} for d in b.dtypes],
-                                                         params.get("dtype", "all"))), id="as-dtype-wrap"),
+            ui.labeled("Data type", ui.dropdown("as-dtype", [], None, style={"minWidth": "150px"})),
+            html.Div(ui.spanning_switch("as-spanning", b, "Only sets spanning data types",
+                                        params.get("spanning") == "1"), id="as-spanning-wrap"),
         ], className="controls"),
         html.Div(id="as-help", className="small text-secondary mb-2"),
         html.Div(id="as-note"),
@@ -54,143 +73,176 @@ def layout(b, params):
     ])
 
 
+def _model_header(b):
+    d = b.design
+    lines = b.model_lines()
+    body = [html.Div([html.Span("Model ", className="text-secondary"), html.Code(d.get("formula", "–")),
+                      html.Span(" (automatic: no design in project.yml)" if d.get("source") == "auto" else "",
+                                className="text-secondary")])]
+    body += [html.Div(line) for line in lines]
+    warn = [ui.note(n, "warn") for n in d.get("notes", [])]
+    skipped = b.manifest.get("skipped_comparisons", [])
+    if skipped:
+        warn.append(ui.note("Not estimable from the sampled combinations (not tested): " + "; ".join(skipped), "warn"))
+    return [html.Div(body, className="small model-header mb-2"), *warn]
+
+
 def _short(text: str, n: int = 70) -> str:
     return text if len(text) <= n else text[: n - 1] + "…"
 
 
-def _comparison(b, entity, variable, a, bb):
-    """``(stored contrast, sign, label)`` for the current controls."""
-    if b.var_types.get(b.canonical(variable)) == "continuous":
-        return "slope", 1, f"slope of {variable}"
-    if a == ALL_LEVELS or a is None:
-        return "omnibus", 1, f"any difference among {variable} levels (F test)"
-    contrast, sign = b.resolve_pair(entity, variable, a, bb)
-    return contrast, sign, f"{a} vs {bb}"
+def _dtype_options(b, entity):
+    if entity == "factor":
+        return [{"label": "joint (all data types)", "value": JOINT}]
+    if entity == "feature":
+        return [{"label": "All", "value": "all"}] + [{"label": th.DTYPE_LABEL.get(d, d), "value": d} for d in b.dtypes]
+    return [{"label": "All (each set in its scope)", "value": "all"}] + \
+        [{"label": "joint (sets spanning data types)" if d == JOINT else th.DTYPE_LABEL.get(d, d), "value": d}
+         for d in b.set_dtypes()]
 
 
 def register(app, b):
-    @app.callback(Output("as-a", "options"), Output("as-a", "value"), Output("as-a-wrap", "style"),
-                  Output("as-anntype-wrap", "style"), Output("as-dtype-wrap", "style"), Output("as-help", "children"),
-                  Input("as-entity", "value"), Input("as-variable", "value"), State("as-a", "value"),
-                  State("url", "search"))
-    def first_level(entity, variable, current, search):
+    @app.callback(Output("as-cmp", "options"), Output("as-cmp", "value"), Output("as-help", "children"),
+                  Output("as-anntype-wrap", "style"), Output("as-dtype", "options"), Output("as-dtype", "value"),
+                  Output("as-spanning-wrap", "style"),
+                  Input("as-entity", "value"), Input("as-variable", "value"),
+                  State("as-cmp", "value"), State("as-dtype", "value"), State("url", "search"))
+    def controls(entity, variable, current, dtype, search):
         hide, show = {"display": "none"}, {}
-        vis = (show if entity == "term" else hide, show if entity == "feature" else hide, HELP.get(entity, ""))
-        if not variable or b.var_types.get(b.canonical(variable)) == "continuous":
-            return [], None, hide, *vis
-        levels = b.comparison_levels(entity, variable)
-        opts = ([{"label": "All levels (F test)", "value": ALL_LEVELS}] if len(levels) > 2 else []) + \
-            [{"label": str(lv), "value": lv} for lv in levels]
-        wanted = parse_qs((search or "").lstrip("?")).get("a", [None])[0]
+        q = {k: v[0] for k, v in parse_qs((search or "").lstrip("?")).items()}
+        opts = b.comparison_options(variable) if variable else []
         values = [o["value"] for o in opts]
-        value = next((v for v in (current, wanted) if v in values), values[0] if values else None)
-        return opts, value, show, *vis
+        cmp_value = next((v for v in (current, q.get("cmp")) if v in values), values[0] if values else None)
+        dopts = _dtype_options(b, entity)
+        dvals = [o["value"] for o in dopts]
+        dtype = next((v for v in (dtype, q.get("dtype")) if v in dvals), dvals[0] if dvals else None)
+        return opts, cmp_value, HELP.get(entity, ""), show if entity == "term" else hide, dopts, dtype, \
+            show if entity in SET_ENTITIES else hide
 
-    @app.callback(Output("as-b", "options"), Output("as-b", "value"), Output("as-b-wrap", "style"),
-                  Input("as-a", "value"), Input("as-entity", "value"), Input("as-variable", "value"),
-                  State("as-b", "value"), State("url", "search"))
-    def second_level(a, entity, variable, current, search):
-        if not a or a == ALL_LEVELS or not variable:
-            return [], None, {"display": "none"}
-        others = [lv for lv in b.comparison_levels(entity, variable) if lv != a]
-        wanted = parse_qs((search or "").lstrip("?")).get("b", [None])[0]
-        value = next((v for v in (current, wanted) if v in others), others[0] if others else None)
-        return [{"label": str(lv), "value": lv} for lv in others], value, {}
+    @app.callback(Output("as-flip-wrap", "style"), Input("as-variable", "value"), Input("as-cmp", "value"))
+    def flip_visible(variable, cmp):
+        return {} if variable and cmp and b.is_pairwise(variable, cmp) else {"display": "none"}
 
     @app.callback(Output("url", "search", allow_duplicate=True),
-                  Input("as-entity", "value"), Input("as-variable", "value"), Input("as-a", "value"),
-                  Input("as-b", "value"), Input("as-anntype", "value"), Input("as-dtype", "value"),
-                  State("url", "pathname"), prevent_initial_call=True)
-    def keep_in_url(entity, variable, a, bb, ann_type, dtype, pathname):
+                  Input("as-entity", "value"), Input("as-variable", "value"), Input("as-cmp", "value"),
+                  Input("as-flip", "value"), Input("as-anntype", "value"),
+                  Input("as-dtype", "value"), Input("as-spanning", "value"), State("url", "pathname"),
+                  prevent_initial_call=True)
+    def keep_in_url(entity, variable, cmp, flip, ann_type, dtype, spanning, pathname):
         """The selections live in the URL, so the tab reopens as it was left (and links can be shared)."""
         if pathname != "/associations":
             return no_update
-        q = ui.href("", entity=entity, variable=variable, a=a, b=bb if a and a != ALL_LEVELS else None,
-                    ann_type=ann_type if entity == "term" else None, dtype=dtype if dtype not in (None, "all") else None)
-        return q  # "" when every control is at its default, so a stale query is cleared
+        return ui.href("", entity=entity, variable=variable, cmp=cmp, flip="1" if flip else None,
+                       ann_type=ann_type if entity == "term" else None,
+                       dtype=dtype if dtype not in (None, "all") else None,
+                       spanning="1" if spanning and entity in SET_ENTITIES else None)
 
     @app.callback(Output("as-plot", "figure"), Output("as-table", "children"), Output("as-note", "children"),
-                  Input("as-entity", "value"), Input("as-variable", "value"), Input("as-a", "value"),
-                  Input("as-b", "value"), Input("as-anntype", "value"), Input("as-dtype", "value"),
-                  Input("filters", "data"), Input("theme", "data"))
-    def results(entity, variable, a, bb, ann_type, dtype, filters, theme):
+                  Input("as-entity", "value"), Input("as-variable", "value"), Input("as-cmp", "value"),
+                  Input("as-flip", "value"), Input("as-anntype", "value"),
+                  Input("as-dtype", "value"), Input("as-spanning", "value"), Input("filters", "data"),
+                  Input("theme", "data"))
+    def results(entity, variable, cmp, flip, ann_type, dtype, spanning, filters, theme):
         fdr = (filters or {}).get("fdr", b.fdr)
-        if not variable:
-            return th.empty_figure(theme, "Choose a variable"), html.Div(), None
-        contrast, sign, label = _comparison(b, entity, variable, a, bb)
-        if contrast is None:
-            return th.empty_figure(theme, "Choose two levels to compare"), html.Div(), None
+        if not variable or not cmp:
+            return th.empty_figure(theme, "Choose a design variable and a comparison"), html.Div(), None
+        info = b.comparison(variable, cmp) or {"kind": "t", "df": 1}
+        notes = []
+        if entity in SET_ENTITIES and info["kind"] == "F":
+            notes.append(ui.note("Set tests (fry for groups, camera for terms) are run for one-degree-of-freedom "
+                                 "comparisons only: pick a pairwise comparison, a slope, a simple effect or a named "
+                                 "contrast."))
+            return th.empty_figure(theme, "No set tests for multi-df comparisons"), html.Div(), notes
+        sign = -1 if flip and b.is_pairwise(variable, cmp) else 1
+        label = reverse_label(cmp) if sign == -1 else cmp
+        notes += [ui.note(n) for n in b.comparison_notes(variable, cmp, sign, entity)]
         kw = {"sign": sign}
         if entity == "term":
             kw["ann_type"] = ann_type
-        if entity == "feature" and dtype and dtype != "all":
+        if entity in SET_ENTITIES:
+            kw["test"] = SET_TEST_OF[entity]
+        if dtype and dtype != "all":
             kw["dtype"] = dtype
-        df = b.association_table(entity, variable, contrast, **kw)
-        notes = []
-        canon = b.canonical(variable)
-        if canon != variable:
-            notes.append(ui.note(f"'{variable}' splits the samples exactly like '{canon}', so it is tested once; "
-                                 f"these are the '{canon}' results."))
-        if b.nesting.get(canon):
-            u = b.nesting[canon]
-            notes.append(ui.note(f"'{canon}' is nested over '{u}': tested on {u}-level means "
-                                 f"(n = number of {u} levels), because replicates of one {u} are not independent "
-                                 f"observations of {canon}."))
-        if b.manifest.get("descriptive_only") and entity != "feature":
-            notes.append(ui.note("Unpaired run: these tests have little replication; treat p-values as descriptive.",
-                                 "warn"))
+        df = b.association_table(entity, variable, cmp, **kw)
+        if entity in SET_ENTITIES and len(df):      # features per data type of each set (the whole set)
+            table = b.groups if entity == "group" else b.terms
+            comp = table.reindex(df["entity_id"].to_numpy())
+            for c in [f"n_{d}" for d in b.dtypes] + ["n_dtypes", "composition"]:
+                df[c] = comp[c].to_numpy()
+            if spanning:
+                df = df[df["n_dtypes"].fillna(0) > 1]
+            df["hover_count"] = df["composition"].fillna("") + "; " + df["n"].map(lambda n: f"{int(n):,}") + " tested"
+        if entity in SET_ENTITIES and dtype in (JOINT, "all") and b.set_info.get("joint"):
+            notes.append(ui.note("Each set is tested once, in one scope: a set with features of several data types "
+                                 "jointly (dtype 'joint': all its features together; fry puts every feature on the "
+                                 "scale of its own residual standard deviation, and camera compares the set with the "
+                                 "other features of its own data types), every other set in its own data type."))
         if df.empty:
-            return th.empty_figure(theme, "No tests for this selection (too little replication?)"), html.Div(), notes
+            return th.empty_figure(theme, "No tests for this selection"), html.Div(), notes
         if entity == "feature":
             df["full_name"] = df["entity_id"].map(b.feature_label)
             df["name"] = df["full_name"].map(_short)
             df["group"] = df["entity_id"].map(b.features["group"])
             df["display_name"] = df["entity_id"].map(b.features["display_name"])
-            id_col, extra = "feature_id", [("display_name", "name"), ("group", "group", None, 120)]
+            id_col, extra = "feature_id", [("display_name", "name"), ("dtype", None, None, 70),
+                                           ("group", "group", None, 120)]
         elif entity == "group":
-            df["full_name"] = df["entity_id"] + "  " + df["entity_id"].map(b.groups["top_term"]).fillna("")
-            df["name"] = df["full_name"].map(_short)
-            df["size"] = df["entity_id"].map(b.groups["size"])
-            df["n_features"] = df["size"]
-            df["top_term"] = df["entity_id"].map(b.groups["top_term"])
-            id_col, extra = "group", [("size", "features", "int", 90), ("top_term", "top enriched term")]
+            df["full_name"] = df["entity_id"] + "  (" + df["entity_id"].map(b.groups["composition"]).fillna("") + ")"
+            df["name"] = df["entity_id"]
+            id_col, extra = "group", b.composition_columns() + [("n", "features tested", "int", 120),
+                                                                 ("dtype", None, None, 70)]
+        elif entity == "factor":
+            df["full_name"] = df["entity_id"].map(b.factor_label)
+            df["name"] = df["full_name"]
+            df["factor_class"] = df["entity_id"].map(lambda f: b.factor_info(f).get("factor_class"))
+            id_col, extra = "factor", [("factor_class", "class", None, 120), ("unit", "unit", None, 110)]
         else:
             df["full_name"] = df["entity_id"].map(lambda e: b.term_label(e, 10_000))
             df["name"] = df["full_name"].map(_short)
             df["term_name"] = df["entity_id"].map(b.terms["term_name"])
-            df["n_features"] = df["entity_id"].map(b.terms["n_features"])
-            id_col, extra = "entity_id", [("term_name", "name"), ("n_features", "features", "int", 90)]
+            id_col, extra = "entity_id", [("term_name", "name")] + b.composition_columns() + \
+                [("n", "features tested", "int", 120), ("dtype", None, None, 70)]
         df[id_col] = df["entity_id"]
-        if contrast == "omnibus":
+        if info["kind"] == "F":
             top = df.sort_values("p").head(40)
-            fig = fg.ranked_bars(top, theme, fdr, "statistic", "name", "moderated F",
-                                 count_col="n_features" if entity != "feature" else None)
+            fig = fg.ranked_bars(top, theme, fdr, "statistic", "name",
+                                 "GLS F" if entity == "factor" else "moderated F")
             effect_cols = [("statistic", "F", "num", 90)]
         else:
-            unit = {"feature": "Δ mean log abundance (≈ log2 FC)", "group": "Δ eigengene (SD)", "term": "Δ term eigengene (SD)"}[entity]
-            if contrast == "slope":
-                unit = {"feature": "slope (log abundance per unit)", "group": "slope (SD per unit)",
-                        "term": "slope (SD per unit)"}[entity]
-            fig = fg.volcano(df, theme, fdr, f"{unit}: {label}" if contrast != "slope" else unit,
-                             count_col="n_features" if entity != "feature" else None)
-            effect_cols = [("effect", "effect", "num", 90), ("statistic", "moderated t", "num", 110)]
+            xlab = b.effect_axis_label(entity, variable, label)
+            fig = fg.volcano(df, theme, fdr, xlab, detail_col="hover_count" if entity in SET_ENTITIES else None)
+            stat_name = {"feature": "moderated t", "group": "fry t", "factor": "GLS t", "term": "camera t"}
+            effect_header = {"feature": "log2 FC", "factor": "score difference"}.get(entity, "mean log2 FC")
+            effect_cols = [("effect", effect_header, "num", 120), ("statistic", stat_name[entity], "num", 110)]
         sig = df[df["padj"] < fdr].sort_values("p")
         shown = sig if len(sig) else df.sort_values("p").head(200)
-        caption = f"{label}: {len(sig):,} of {len(df):,} significant at FDR < {fdr}" if len(sig) else \
-            f"{label}: none significant at FDR < {fdr}; showing the 200 smallest p-values"
+        name = contrast_label(label)
+        caption = f"{name}: {len(sig):,} of {len(df):,} significant at FDR < {fdr}" if len(sig) else \
+            f"{name}: none significant at FDR < {fdr}; showing the 200 smallest p-values"
         cols = [(id_col, None, None, 230)] + extra + effect_cols + [("p", "p", "p", 90), ("padj", "padj", "p", 90)]
         table = html.Div([html.Div(caption, className="small text-secondary mb-1"),
                           ui.grid("as-grid", shown, cols, height=460, export_name=f"associations_{variable}")])
         return fig, table, notes
 
     @app.callback(Output("url", "href", allow_duplicate=True), Input("as-plot", "clickData"), State("as-entity", "value"),
-                  prevent_initial_call=True)
-    def click(click, entity):
+                  State("as-variable", "value"), prevent_initial_call=True)
+    def click(click, entity, variable):
         if not click:
             return no_update
         cd = click["points"][0].get("customdata")
         if cd is None:
             return no_update
         key = cd[0]
-        return {"feature": ui.href("/feature", id=key), "group": ui.href("/groups", group=key),
-                "term": ui.href("/terms", term=key)}[entity]
+        return {"feature": ui.href("/feature", id=key, **_profile_params(variable)),
+                "group": ui.href("/groups", group=key, **_profile_params(variable)),
+                "term": ui.href("/terms", term=key, **_profile_params(variable)),
+                "factor": ui.href("/factors", factor=key)}[entity]
+
+
+def _profile_params(variable):
+    """For an interaction (or its simple effects), open the profile plot by the first factor split by the
+    second, so the two factors are seen together."""
+    if variable and INTERACTION_SEP in variable:
+        a, c = variable.split(INTERACTION_SEP, 1)
+        return {"var": a.strip(), "split": c.strip()}
+    return {"var": variable} if variable and variable != "contrast" else {}

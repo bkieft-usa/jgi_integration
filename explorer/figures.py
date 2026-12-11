@@ -1,7 +1,7 @@
 """Plotly figure builders. Every function takes ``theme`` ('light' | 'dark')."""
 from __future__ import annotations
 
-from typing import Dict, Iterable, List, Optional
+from typing import Dict, List, Optional
 
 import numpy as np
 import pandas as pd
@@ -54,31 +54,6 @@ def similarity_heatmap(sim: pd.DataFrame, theme, height: int = 480) -> go.Figure
                  margin=dict(l=8 if len(sim) > 60 else 160, r=8, t=8, b=8))
 
 
-def agreement_dots(types: pd.DataFrame, labels: Dict[str, str], theme, height: Optional[int] = None) -> go.Figure:
-    """Observed same-group share of co-annotated feature pairs vs the share expected with
-    random groups (permutation mean ± 2 SD), one row per annotation type."""
-    c = th.chrome(theme)
-    df = types.sort_values("ratio")
-    names = [labels.get(a, a) for a in df["ann_type"]]
-    fig = go.Figure()
-    fig.add_trace(go.Scatter(
-        x=df["expected"], y=names, mode="markers", name="random groups (mean ± 2 SD)",
-        marker=dict(size=8, color=c["neutral_mark"], symbol="line-ns-open", line=dict(width=2, color=c["muted"])),
-        error_x=dict(type="data", array=2 * df["null_sd"], color=c["muted"], thickness=1.5, width=0),
-        hovertemplate="%{y}<br>expected with random groups %{x:.3f}<extra></extra>"))
-    sig = df["p"] < 0.05
-    fig.add_trace(go.Scatter(
-        x=df["observed"], y=names, mode="markers", name="observed (blue: permutation p < 0.05)",
-        marker=dict(size=10, color=np.where(sig, th.cat(theme, 0), c["muted"]),
-                    line=dict(width=1.5, color=c["surface"])),
-        customdata=np.stack([df["ratio"], df["p"], df["n_features"], df["n_terms"]], axis=1),
-        hovertemplate="%{y}<br>observed %{x:.3f} (%{customdata[0]:.1f}× random)<br>permutation p = "
-                      "%{customdata[1]:.3f}<br>%{customdata[2]} features, %{customdata[3]} terms<extra></extra>"))
-    return _base(fig, theme, height or max(260, 28 * len(df) + 80),
-                 xaxis_title="Share of co-annotated feature pairs that fall in the same group (mean over terms)",
-                 legend=dict(orientation="h", y=1.02, yanchor="bottom", x=0), margin=dict(l=200, r=16, t=40, b=48))
-
-
 def type_group_bars(counts: pd.DataFrame, theme, height: Optional[int] = None) -> go.Figure:
     """Features of one annotation type per data-driven group (``group, k, size, share_of_group``)."""
     df = counts.iloc[::-1]
@@ -111,18 +86,18 @@ def wrap_label(text, width: int = 100) -> str:
     return "<br>".join(textwrap.wrap(text, width=width, break_long_words=True, break_on_hyphens=False)) or text
 
 
-def _hover_parts(df: pd.DataFrame, name_col: str, full_col: Optional[str], count_col: Optional[str]):
+def _hover_parts(df: pd.DataFrame, name_col: str, full_col: Optional[str], detail_col: Optional[str]):
     full = (df[full_col] if full_col and full_col in df else df[name_col]).map(wrap_label)
-    count = (df[count_col].map(lambda n: f"<br>{int(n):,} features" if pd.notna(n) else "")
-             if count_col and count_col in df else pd.Series("", index=df.index))
+    count = (df[detail_col].map(lambda t: f"<br>{t}" if isinstance(t, str) and t else "")
+             if detail_col and detail_col in df else pd.Series("", index=df.index))
     return full, count
 
 
 def volcano(df: pd.DataFrame, theme, fdr: float, effect_label: str, name_col: str = "name",
-            height: int = 460, full_col: Optional[str] = "full_name", count_col: Optional[str] = None) -> go.Figure:
+            height: int = 460, full_col: Optional[str] = "full_name", detail_col: Optional[str] = None) -> go.Figure:
     c = th.chrome(theme)
     df = df.assign(nlp=-np.log10(df["p"].clip(lower=1e-300)))
-    full, count = _hover_parts(df, name_col, full_col, count_col)
+    full, count = _hover_parts(df, name_col, full_col, detail_col)
     df = df.assign(_hover=full, _count=count)
     sig = df["padj"] < fdr
     fig = go.Figure()
@@ -143,12 +118,12 @@ def volcano(df: pd.DataFrame, theme, fdr: float, effect_label: str, name_col: st
 
 def ranked_bars(df: pd.DataFrame, theme, fdr: float, value_col: str, label_col: str, xlab: str,
                 height: Optional[int] = None, full_col: Optional[str] = "full_name",
-                count_col: Optional[str] = None) -> go.Figure:
+                detail_col: Optional[str] = None) -> go.Figure:
     """Horizontal bars, largest at the top. The axis shows ``label_col`` (short); the hover shows the
-    full label (``full_col``, wrapped every 100 characters) and the feature count when given."""
+    full label (``full_col``, wrapped every 100 characters) and a line of text from ``detail_col`` when given."""
     c = th.chrome(theme)
     df = df.iloc[::-1]
-    full, count = _hover_parts(df, label_col, full_col, count_col)
+    full, count = _hover_parts(df, label_col, full_col, detail_col)
     sig = df["padj"] < fdr
     fig = go.Figure(go.Bar(
         x=df[value_col], y=df[label_col], orientation="h",
@@ -255,10 +230,12 @@ def dendrogram(native: Dict, theme, selected_group: Optional[str] = None, height
     leaves = native["leaf_groups"]
     lx = 5 + 10 * np.arange(len(leaves))
     is_sel = np.array([g == selected_group for g in leaves])
+    # a group can sit on several branches (merged WGCNA modules, unassigned features): each leaf says its size
+    text = [f"{g} · {n:,} feature{'s' if n != 1 else ''}" for g, n in zip(leaves, native["leaf_sizes"])]
     fig.add_trace(go.Scatter(x=lx, y=np.zeros(len(leaves)), mode="markers", showlegend=False,
                              marker=dict(size=np.where(is_sel, 12, 5),
                                          color=np.where(is_sel, th.cat(theme, 0), c["neutral_mark"])),
-                             customdata=np.array(leaves), hovertemplate="%{customdata}<extra></extra>"))
+                             customdata=np.array(leaves), text=text, hovertemplate="%{text}<extra></extra>"))
     if native.get("cut_height"):
         fig.add_hline(y=native["cut_height"], line=dict(color=th.cat(theme, 1), width=1),
                       annotation_text="cut height", annotation_font_color=c["ink2"])
@@ -325,19 +302,54 @@ def hdbscan_icicle(native: Dict, theme, selected_group: Optional[str] = None, he
 
 
 def profile_strip(values: pd.Series, samples: pd.DataFrame, variable: str, levels: List, theme, ylab: str,
-                  height: int = 340, title: Optional[str] = None) -> go.Figure:
-    """Per-sample values grouped by a metadata variable: points + level means."""
+                  height: int = 340, title: Optional[str] = None, split: Optional[str] = None,
+                  split_levels: Optional[List] = None) -> go.Figure:
+    """Per-sample values grouped by a metadata variable: points + level means. With ``split`` (a second,
+    categorical variable), one colour per level of ``split`` and a line through its means (± SE) across the
+    levels of ``variable``: non-parallel lines are what an interaction looks like."""
     c = th.chrome(theme)
-    df = pd.DataFrame({"v": values}).join(samples[[variable]], how="inner").dropna()
+    cols = [variable] + ([split] if split and split != variable and split in samples.columns else [])
+    df = pd.DataFrame({"v": values}).join(samples[cols], how="inner").dropna()
     fig = go.Figure()
     if df.empty:
         return th.empty_figure(theme, "No samples with this metadata variable", height)
     continuous = pd.api.types.is_numeric_dtype(df[variable]) and df[variable].nunique() > 8
+    split_on = len(cols) == 2
     if continuous:
-        fig.add_trace(go.Scatter(x=df[variable], y=df["v"], mode="markers", text=df.index,
-                                 marker=dict(size=8, color=th.cat(theme, 0)),
-                                 hovertemplate="%{text}<br>%{x}: %{y:.2f}<extra></extra>", showlegend=False))
-        xlab = variable
+        groups = df.groupby(split, sort=False) if split_on else [(None, df)]
+        styles = th.category_style(theme, [str(lv) for lv in (split_levels or sorted(df[split].unique(), key=str))]) \
+            if split_on else {}
+        for i, (lv, sub) in enumerate(groups):
+            col, sym = styles.get(str(lv), (th.cat(theme, 0), "circle"))
+            fig.add_trace(go.Scatter(x=sub[variable], y=sub["v"], mode="markers", text=sub.index,
+                                     name=f"{split}={lv}" if split_on else None, showlegend=split_on,
+                                     marker=dict(size=8, color=col, symbol=sym),
+                                     hovertemplate="%{text}<br>%{x}: %{y:.2f}<extra></extra>"))
+    elif split_on:
+        order = [lv for lv in levels if lv in set(df[variable])]
+        pos = {lv: i for i, lv in enumerate(order)}
+        slv = [lv for lv in (split_levels or sorted(df[split].unique(), key=str)) if lv in set(df[split])]
+        styles = th.category_style(theme, [str(lv) for lv in slv])
+        width = 0.5
+        offs = {lv: (k - (len(slv) - 1) / 2) * (width / max(len(slv), 1)) for k, lv in enumerate(slv)}
+        rng = np.random.default_rng(0)
+        for lv in slv:
+            sub = df[df[split] == lv]
+            col, sym = styles[str(lv)]
+            x = sub[variable].map(pos) + offs[lv]
+            fig.add_trace(go.Scatter(x=x + rng.uniform(-0.04, 0.04, len(sub)), y=sub["v"], mode="markers",
+                                     text=sub.index, legendgroup=str(lv), showlegend=False,
+                                     marker=dict(size=6, color=col, symbol=sym, opacity=0.45),
+                                     hovertemplate="%{text}<br>%{y:.2f}<extra></extra>"))
+            agg = sub.groupby(variable)["v"].agg(["mean", "std", "count"]).reindex(order).dropna(subset=["mean"])
+            se = (agg["std"] / np.sqrt(agg["count"])).fillna(0)
+            fig.add_trace(go.Scatter(x=agg.index.map(pos) + offs[lv], y=agg["mean"], mode="lines+markers",
+                                     name=f"{split}={lv}", legendgroup=str(lv),
+                                     error_y=dict(type="data", array=se.to_numpy(), thickness=1.2, width=4, color=col),
+                                     line=dict(color=col, width=2.5), marker=dict(size=10, color=col, symbol=sym),
+                                     hovertemplate=f"{split}={lv}<br>%{{y:.2f}} (mean ± SE)<extra></extra>"))
+        fig.update_xaxes(tickmode="array", tickvals=list(range(len(order))), ticktext=[str(o) for o in order],
+                         tickangle=-35 if len(order) > 4 else 0)
     else:
         order = [lv for lv in levels if lv in set(df[variable])]
         pos = {lv: i for i, lv in enumerate(order)}
@@ -355,9 +367,75 @@ def profile_strip(values: pd.Series, samples: pd.DataFrame, variable: str, level
                                  text=[str(o) for o in order]))
         fig.update_xaxes(tickmode="array", tickvals=list(range(len(order))), ticktext=[str(o) for o in order],
                          tickangle=-35 if len(order) > 4 else 0)
-        xlab = variable
-    return _base(fig, theme, height, xaxis_title=xlab, yaxis_title=ylab, title=title,
-                 margin=dict(l=56, r=16, t=36 if title else 16, b=90 if len(levels) > 4 else 48))
+    legend = dict(orientation="h", y=1.02, yanchor="bottom", x=0) if split_on else None
+    return _base(fig, theme, height, xaxis_title=variable, yaxis_title=ylab, title=title, legend=legend,
+                 margin=dict(l=56, r=16, t=(36 if title else 16) + (28 if split_on else 0),
+                             b=90 if len(levels) > 4 else 48))
+
+
+def bait_profiles(prof: pd.DataFrame, samples: pd.DataFrame, variable: Optional[str], levels: List, theme,
+                  height: int = 420, added: Optional[List[str]] = None) -> go.Figure:
+    """A bait's profile (first row, drawn bold) and its top co-varying features (other rows), as mean
+    integrated z-score per level of ``variable`` (or along ``variable`` when continuous). ``prof``: rows
+    = series labels, columns = the integrated matrix's columns. ``added``: short labels of the last
+    ``len(added)`` rows, features the user added; they are drawn grey and labelled at their line's end."""
+    c = th.chrome(theme)
+    cols = [s for s in prof.columns if s in samples.index] if variable and variable in samples.columns else []
+    fig = go.Figure()
+    if cols:
+        meta = samples.loc[cols, variable]
+        if pd.api.types.is_numeric_dtype(meta) and meta.nunique() > 8:
+            order = meta.sort_values().index
+            x, Y, xlab = meta.loc[order].to_numpy(), prof[order], variable
+        else:
+            lv = [v for v in levels if v in set(meta)]
+            Y = prof[cols].T.groupby(meta.to_numpy()).mean().reindex(lv).T
+            x, xlab = [str(v) for v in lv], f"{variable} (mean per level)"
+    else:
+        x, Y, xlab = [str(v) for v in prof.columns], prof, "sample"
+    added = list(added or [])
+    first_added = len(Y) - len(added)
+    ends = []                     # (last y, its x, label) of each added line
+    for i, (name, row) in enumerate(Y.iterrows()):
+        first = i == 0
+        y = row.to_numpy(dtype=float)
+        if i >= first_added:      # added by the user: grey, labelled at the end of its line
+            fig.add_trace(go.Scatter(
+                x=x, y=y, mode="lines+markers", name=str(name), line=dict(color=c["muted"], width=1.8),
+                marker=dict(size=5), hovertemplate=f"{name} (added)<br>%{{x}}: %{{y:.2f}}<extra></extra>"))
+            ok = np.flatnonzero(np.isfinite(y))
+            if len(ok):
+                ends.append((y[ok[-1]], x[ok[-1]], added[i - first_added]))
+            continue
+        fig.add_trace(go.Scatter(
+            x=x, y=y, mode="lines+markers", name=str(name),
+            line=dict(color=c["ink"] if first else th.cat(theme, (i - 1) % 8), width=3.5 if first else 1.8),
+            marker=dict(size=7 if first else 5), opacity=1 if first else 0.85,
+            hovertemplate=f"{name}<br>%{{x}}: %{{y:.2f}}<extra></extra>"))
+    if ends:                      # end labels spread apart vertically so close line ends stay readable
+        vals = Y.to_numpy(dtype=float)
+        lo, hi = float(np.nanmin(vals)), float(np.nanmax(vals))
+        order = np.argsort([e[0] for e in ends], kind="stable")
+        ys = _spread(np.array([ends[k][0] for k in order]), lo, hi, (hi - lo) * 14 / max(height - 136, 100))
+        for k, ly in zip(order, ys):
+            fig.add_annotation(x=ends[k][1], y=ly, text=ends[k][2], showarrow=False, xanchor="left", xshift=8,
+                               font=dict(color=c["ink2"], size=10))
+    right = 16 + (7 * max(len(t) for t in added) if added else 0)
+    return _base(fig, theme, height, xaxis_title=xlab, yaxis_title="integrated z-score", hoverlabel=HOVER_BOX,
+                 legend=dict(orientation="h", y=-0.25, yanchor="top", x=0), margin=dict(l=56, r=right, t=16, b=120))
+
+
+def detection_bars(df: pd.DataFrame, theme, condition_label: str, height: Optional[int] = None) -> go.Figure:
+    """Share of samples per condition in which a feature was detected."""
+    c = th.chrome(theme)
+    df = df.sort_values("condition", ascending=False)
+    fig = go.Figure(go.Bar(x=df["rate"], y=df["condition"].astype(str), orientation="h",
+                           marker=dict(color=np.where(df["rate"] > 0, th.cat(theme, 0), c["neutral_mark"]),
+                                       cornerradius=4),
+                           hovertemplate="%{y}: detected in %{x:.0%} of samples<extra></extra>"))
+    return _base(fig, theme, height or max(200, 18 * len(df) + 70), xaxis=dict(title="detected in (share of samples)",
+                                                                                range=[0, 1.02], tickformat=".0%"),
+                 yaxis=dict(title=condition_label, tickfont=dict(size=10)), bargap=0.25)
 
 
 def composition_bars(df: pd.DataFrame, theme, fdr: float, height: Optional[int] = None) -> go.Figure:
@@ -389,46 +467,208 @@ def term_group_bars(df: pd.DataFrame, theme, fdr: float, height: Optional[int] =
                  margin=dict(l=140, r=16, t=16, b=48), bargap=0.25)
 
 
-def enrichment_heatmap(mat: pd.DataFrame, theme, metric_label: str, height: Optional[int] = None,
-                       hover: Optional[np.ndarray] = None) -> go.Figure:
-    fig = go.Figure(go.Heatmap(
-        z=mat.to_numpy(), x=mat.columns, y=mat.index, colorscale=th.sequential_scale(theme), xgap=1, ygap=1,
-        colorbar=dict(title=metric_label, thickness=10), hoverongaps=False,
-        customdata=hover, hovertemplate="%{y}<br>%{x}<br>" + metric_label + " %{z:.2f}"
-                                        + ("<br>%{customdata}" if hover is not None else "") + "<extra></extra>"))
-    return _base(fig, theme, height or max(360, 16 * len(mat) + 160),
-                 xaxis=dict(tickangle=-60, tickfont=dict(size=9), showgrid=False),
-                 yaxis=dict(tickfont=dict(size=10), autorange="reversed", showgrid=False),
-                 margin=dict(l=320, r=16, t=16, b=120), clickmode="event")
+def covariation_type_bars(df: pd.DataFrame, theme, chance: float, height: Optional[int] = None) -> go.Figure:
+    """Per annotation type, the share of scored terms that co-vary more than random features.
 
-
-def discovery_network(nodes: pd.DataFrame, edges: pd.DataFrame, theme, height: int = 460) -> go.Figure:
-    """Features carrying a knowledge-driven group and their unannotated network neighbours.
-
-    ``nodes``: indexed by feature ID with ``x, y, kind ('member' | 'candidate'), hover``.
-    ``edges``: ``source, target``. Clicking a node returns its feature ID as ``customdata[0]``.
-    """
+    ``df``: ``ann_type, annotation, n_scored, n_covary, share``; ``chance``: the share expected by
+    chance (dashed line). Clicking a bar returns the annotation type as ``customdata[2]``."""
     c = th.chrome(theme)
-    fig = go.Figure()
-    if len(edges):
-        pos = nodes[["x", "y"]]
-        e = edges[edges["source"].isin(pos.index) & edges["target"].isin(pos.index)]
-        nan = np.full(len(e), np.nan)
-        fig.add_trace(go.Scatter(
-            x=np.column_stack([pos.loc[e["source"], "x"], pos.loc[e["target"], "x"], nan]).ravel(),
-            y=np.column_stack([pos.loc[e["source"], "y"], pos.loc[e["target"], "y"], nan]).ravel(),
-            mode="lines", line=dict(color=c["axis"], width=1), hoverinfo="skip", showlegend=False))
-    styles = {"member": ("carries the annotation", th.cat(theme, 0), 11, 1, c["surface"]),
-              "candidate": ("unannotated candidate", c["surface"], 13, 2.5, th.cat(theme, 1))}
-    for kind, (name, fill, size, lw, line) in styles.items():
-        sub = nodes[nodes["kind"] == kind]
+    d = df.iloc[::-1]
+    fig = go.Figure(go.Bar(
+        x=d["share"], y=d["annotation"], orientation="h", marker=dict(color=th.cat(theme, 0), cornerradius=4),
+        customdata=np.stack([d["n_covary"], d["n_scored"], d["ann_type"]], axis=1),
+        hovertemplate="%{y}<br>%{customdata[0]} of %{customdata[1]} terms (%{x:.0%}) co-vary more than random "
+                      "features<extra></extra>"))
+    fig.add_vline(x=chance, line=dict(color=c["ink2"], width=1, dash="dash"),
+                  annotation=dict(text=f"chance ({chance:.0%})", font=dict(size=10, color=c["ink2"]),
+                                  yanchor="bottom"), annotation_position="top right")
+    xmax = max(float(d["share"].max()) if len(d) else 0, chance) * 1.15
+    return _base(fig, theme, height or max(200, 24 * len(d) + 80),
+                 xaxis=dict(title="Share of terms that co-vary more than random features", tickformat=".0%",
+                            range=[0, min(1.0, xmax) if xmax > 0 else 1]),
+                 yaxis=dict(tickfont=dict(size=11)), margin=dict(l=220, r=24, t=28, b=48), bargap=0.3,
+                 clickmode="event")
+
+
+def coherence_ranges(df: pd.DataFrame, theme, percentile: int, height: Optional[int] = None) -> go.Figure:
+    """One row per term: its coherence (dot) against the coherence of random sets of the same composition
+    (bar from their median to their ``percentile``-th percentile). ``df``: ``label, entity_id, coherence,
+    coherence_random, coherence_random_95, covaries, n_scored, random_percentile``. Clicking a dot returns the
+    entity_id as ``customdata[0]``."""
+    c = th.chrome(theme)
+    d = df.iloc[::-1]
+    xs, ys = [], []
+    for lo, hi, y in zip(d["coherence_random"], d["coherence_random_95"], d["label"]):
+        xs += [lo, hi, None]
+        ys += [y, y, None]
+    fig = go.Figure(go.Scatter(x=xs, y=ys, mode="lines", line=dict(color=c["neutral_mark"], width=7),
+                               name=f"random sets: median to {percentile}th percentile", hoverinfo="skip"))
+    above = d["covaries"].fillna(False).astype(bool).to_numpy()
+    for mask, name, color in ((above, "co-varies more than random features", th.cat(theme, 0)),
+                              (~above, "within the random range", c["muted"])):
+        sub = d[mask]
         if sub.empty:
             continue
         fig.add_trace(go.Scatter(
-            x=sub["x"], y=sub["y"], mode="markers", name=name,
-            marker=dict(size=size, color=fill, line=dict(width=lw, color=line)),
-            customdata=np.stack([sub.index, sub["hover"]], axis=1),
-            hovertemplate="%{customdata[1]}<extra></extra>"))
-    axis = dict(visible=False, showgrid=False, zeroline=False)
-    return _base(fig, theme, height, xaxis=axis, yaxis={**axis, "scaleanchor": "x"}, hoverlabel=HOVER_BOX,
-                 legend=dict(orientation="h", y=1.02, x=0, yanchor="bottom"), margin=dict(l=10, r=10, t=30, b=10))
+            x=sub["coherence"], y=sub["label"], mode="markers", name=name,
+            marker=dict(size=9, color=color, line=dict(width=1, color=c["surface"])),
+            customdata=np.stack([sub["entity_id"], sub["n_scored"], sub["coherence_random"],
+                                 sub["coherence_random_95"], sub["random_percentile"]], axis=1),
+            hovertemplate="%{y}<br>coherence %{x:.2f} (%{customdata[1]} features)<br>random sets: median "
+                          "%{customdata[2]:.2f}, " + f"{percentile}" + "th percentile %{customdata[3]:.2f}"
+                          "<br>above %{customdata[4]:.0f}% of random sets<extra></extra>"))
+    return _base(fig, theme, height or max(260, 20 * len(d) + 110),
+                 xaxis=dict(title="Coherence: mean correlation between the term's features", zeroline=True),
+                 yaxis=dict(tickfont=dict(size=10)), margin=dict(l=300, r=16, t=16, b=48),
+                 legend=dict(orientation="h", yanchor="bottom", y=1.0, x=0), clickmode="event")
+
+
+def spread_scatter(df: pd.DataFrame, theme, height: int = 420) -> go.Figure:
+    """Groups a term's grouped features span (y) against the median for random sets of the same composition
+    (x), log scales, with the diagonal. ``df``: ``label, entity_id, n_groups, n_groups_random, n_grouped,
+    covaries``. Clicking a point returns the entity_id as ``customdata[0]``."""
+    c = th.chrome(theme)
+    fig = go.Figure()
+    hi = float(max(df["n_groups"].max(), df["n_groups_random"].max(), 2)) if len(df) else 2.0
+    fig.add_trace(go.Scatter(x=[1, hi * 1.1], y=[1, hi * 1.1], mode="lines", hoverinfo="skip",
+                             line=dict(color=c["ink2"], width=1, dash="dash"), name="as many groups as random"))
+    above = df["covaries"].fillna(False).astype(bool).to_numpy()
+    rng = np.random.default_rng(0)       # a little jitter: many terms share small integer counts
+    for mask, name, color, size in ((~above, "within the random range", c["neutral_mark"], 6),
+                                    (above, "co-varies more than random features", th.cat(theme, 0), 8)):
+        sub = df[mask]
+        if sub.empty:
+            continue
+        jit = np.exp(rng.uniform(-0.04, 0.04, (2, len(sub))))
+        fig.add_trace(go.Scatter(
+            x=sub["n_groups_random"] * jit[0], y=sub["n_groups"] * jit[1], mode="markers", name=name,
+            marker=dict(size=size, color=color, opacity=0.8, line=dict(width=0.5, color=c["surface"])),
+            customdata=np.stack([sub["entity_id"], sub["label"], sub["n_groups"], sub["n_groups_random"],
+                                 sub["n_grouped"]], axis=1),
+            hovertemplate="%{customdata[1]}<br>%{customdata[4]} grouped features in %{customdata[2]} groups"
+                          "<br>random features: %{customdata[3]:.0f} groups<extra></extra>"))
+    return _base(fig, theme, height,
+                 xaxis=dict(title="Groups spanned by random features (median)", type="log"),
+                 yaxis=dict(title="Groups spanned by the term", type="log"),
+                 legend=dict(orientation="h", yanchor="bottom", y=1.0, x=0), margin=dict(l=64, r=16, t=16, b=56),
+                 clickmode="event")
+
+
+def factor_r2_heatmap(summary: pd.DataFrame, dtypes: List[str], theme, height: Optional[int] = None) -> go.Figure:
+    """Variance of each data type explained by each latent factor (MOFA+ R2, %), one row per factor.
+
+    ``summary``: ``factor, factor_class, stability, r2_<dtype>``. Clicking a cell returns the factor as
+    ``customdata[0]``."""
+    z = np.column_stack([summary[f"r2_{ds}"].astype(float).to_numpy() * 100 for ds in dtypes])
+    ylab = [f"{f} · {c}" for f, c in zip(summary["factor"], summary["factor_class"])]
+    stab = summary["stability"].map(lambda v: "–" if pd.isna(v) else f"{v:.2f}")
+    custom = np.stack([np.repeat(summary["factor"].to_numpy()[:, None], len(dtypes), axis=1),
+                       np.repeat(stab.to_numpy()[:, None], len(dtypes), axis=1)], axis=-1)
+    fig = go.Figure(go.Heatmap(
+        z=z, x=[th.DTYPE_LABEL.get(d, d) for d in dtypes], y=ylab, zmin=0, colorscale=th.sequential_scale(theme),
+        xgap=2, ygap=2, colorbar=dict(title="% variance", thickness=10), customdata=custom,
+        texttemplate="%{z:.1f}", hovertemplate="%{y}<br>%{x}: %{z:.1f}% of the variance<br>stability across "
+                                                "restarts %{customdata[1]}<extra></extra>"))
+    return _base(fig, theme, height or max(220, 34 * len(summary) + 90),
+                 xaxis=dict(side="top", showgrid=False, ticks=""), yaxis=dict(autorange="reversed", showgrid=False),
+                 margin=dict(l=170, r=16, t=40, b=16), clickmode="event")
+
+
+def design_r2_bars(df: pd.DataFrame, theme, height: Optional[int] = None) -> go.Figure:
+    """Share of a factor's variance explained by the design (``term, r2``): all terms, each term's
+    unique share (with its interactions), and the block beyond the design."""
+    c = th.chrome(theme)
+    df = df.iloc[::-1]
+    colors = [c["neutral_mark"] if t == "block" else th.cat(theme, 0) for t in df["term"]]
+    terms = df["term"].str.replace(" (with its interactions)", "<br>(with its interactions)", regex=False)
+    fig = go.Figure(go.Bar(x=df["r2"] * 100, y=terms, orientation="h", marker=dict(color=colors, cornerradius=4),
+                           hovertemplate="%{y}: %{x:.1f}% of the factor's variance<extra></extra>"))
+    return _base(fig, theme, height or max(200, 30 * len(df) + 80), xaxis=dict(title="% of the factor's variance",
+                                                                               rangemode="tozero"),
+                 margin=dict(l=150, r=16, t=16, b=48), bargap=0.3)
+
+
+LOCUS_ROLES = ("focus", "highlight", "data", "other")
+
+
+def locus_role_color(theme, role: str) -> str:
+    """Fill hue of a gene in the locus track: highlighted features (bait or group members), other
+    integrated features, genes outside the data (neutral). The focus gene takes the data hue and an ink ring."""
+    c = th.chrome(theme)
+    return {"highlight": th.cat(theme, 1), "data": th.cat(theme, 0), "focus": th.cat(theme, 0)}.get(role, c["neutral_mark"])
+
+
+def _spread(xs: np.ndarray, lo: float, hi: float, gap: float) -> np.ndarray:
+    """Sorted label positions moved apart to at least ``gap``, staying within [lo, hi] and as close to
+    ``xs`` as a forward-then-backward sweep allows (``len(xs) * gap`` must fit in the range)."""
+    out = np.asarray(xs, dtype=float).copy()
+    if not len(out):
+        return out
+    gap = min(gap, (hi - lo) / max(len(out) - 1, 1))
+    out[0] = max(out[0], lo)
+    for i in range(1, len(out)):
+        out[i] = max(out[i], out[i - 1] + gap)
+    out[-1] = min(out[-1], hi)
+    for i in range(len(out) - 2, -1, -1):
+        out[i] = min(out[i], out[i + 1] - gap)
+    return out
+
+
+def locus_track(genes: pd.DataFrame, theme, seqid: str, height: int = 340, label_len: int = 28) -> go.Figure:
+    """Genes along a stretch of one sequence, drawn as arrows pointing by strand.
+
+    ``genes``: ``start``, ``end``, ``strand``, ``label``, ``role`` (``LOCUS_ROLES``), ``annotated``
+    (bool; unannotated features of the data are hollow) and ``hover`` (tooltip text)."""
+    c = th.chrome(theme)
+    fig = go.Figure()
+    if genes.empty:
+        return th.empty_figure(theme, "No genes", height)
+    lo, hi = float(genes["start"].min()), float(genes["end"].max())
+    span = max(hi - lo, 1.0)
+    body, head = 0.16, 0.3
+    genes = genes.assign(mid_x=(genes["start"].astype(float) + genes["end"].astype(float)) / 2).sort_values("mid_x")
+    label_x = _spread(genes["mid_x"].to_numpy(), lo, hi, span / max(len(genes), 18))
+    tick_y, label_y = head + 0.22, head + 0.5
+    leaders_x, leaders_y = [], []
+    for g, lx in zip(genes.itertuples(index=False), label_x):
+        s, e = float(g.start), float(g.end)
+        h = min(0.4 * (e - s), 0.025 * span)
+        if g.strand == "+":
+            xs = [s, e - h, e - h, e, e - h, e - h, s, s]
+            ys = [-body, -body, -head, 0, head, body, body, -body]
+        elif g.strand == "-":
+            xs = [e, s + h, s + h, s, s + h, s + h, e, e]
+            ys = [-body, -body, -head, 0, head, body, body, -body]
+        else:
+            xs, ys = [s, e, e, s, s], [-body, -body, body, body, -body]
+        color = locus_role_color(theme, g.role)
+        hollow = g.role != "other" and not bool(g.annotated)
+        fig.add_trace(go.Scatter(
+            x=xs, y=ys, mode="lines", fill="toself", hoveron="fills", hoverinfo="text", text=g.hover,
+            fillcolor=color, opacity=1.0,
+            line=dict(color=c["ink"] if g.role == "focus" else (color if hollow else c["surface"]),
+                      width=3 if g.role == "focus" else (2 if hollow else 1)),
+            showlegend=False))
+        if hollow:   # hollow = unannotated: a faint fill inside the coloured outline
+            fig.data[-1].fillcolor = _with_alpha(color, 0.22)
+        label = str(g.label)
+        label = label if len(label) <= label_len else label[:label_len - 1] + "…"
+        # labels sit in their own lane, spread apart and joined to their gene by a thin leader line
+        leaders_x += [g.mid_x, g.mid_x, lx, None]
+        leaders_y += [head + 0.04, tick_y, label_y - 0.04, None]
+        fig.add_annotation(x=lx, y=label_y, text=f"<b>{label}</b>" if g.role == "focus" else label,
+                           showarrow=False, textangle=-45, xanchor="left", yanchor="bottom",
+                           font=dict(size=10, color=c["ink"] if g.role == "focus" else c["ink2"]))
+    fig.add_trace(go.Scatter(x=leaders_x, y=leaders_y, mode="lines", hoverinfo="skip", showlegend=False,
+                             line=dict(color=c["axis"], width=1)))
+    pad = 0.02 * span
+    return _base(fig, theme, height, hoverlabel=HOVER_BOX, showlegend=False,
+                 xaxis=dict(title=f"{seqid} (bp)", range=[lo - pad, hi + pad], tickformat=",d", showgrid=False),
+                 yaxis=dict(visible=False, range=[-0.5, 2.9], fixedrange=True),
+                 margin=dict(l=24, r=24, t=8, b=48))
+
+
+def _with_alpha(hex_color: str, alpha: float) -> str:
+    h = hex_color.lstrip("#")
+    r, g, b = (int(h[i:i + 2], 16) for i in (0, 2, 4))
+    return f"rgba({r},{g},{b},{alpha})"

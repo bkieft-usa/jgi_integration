@@ -1,28 +1,20 @@
-"""The feature network behind the Data-Driven Groupings view and unannotated-feature discovery.
+"""The feature network behind the Data-Driven Groupings view.
 
-* For network-based grouping methods (e.g. ``network_modules``) the network is the run's own
-  correlation network: the edges that defined the modules.
+* For network-based grouping methods the network is the run's own: the correlation network of
+  ``network_modules`` or the k-NN graph of ``leiden_knn``, the edges that defined the groups.
 * For other methods (hierarchical clustering, HDBSCAN, ...) there are no edges, so each
   grouped feature is linked to its ``k`` most correlated grouped features (a k-nearest-
-  neighbour graph on Pearson correlation of integrated z-scores). This is derived for display
-  and discovery; it is not how those groups were formed.
-
-Neighbour voting ("guilt by association", Gillis & Pavlidis 2012): for a feature, count how
-many of its annotated network neighbours carry each term and test that count with the same
-one-sided hypergeometric test used for group enrichment (background: network features
-annotated with that annotation type).
+  neighbour graph on Pearson correlation of integrated z-scores). This is derived for display;
+  it is not how those groups were formed.
 """
 from __future__ import annotations
 
 import random
-from typing import Dict, Iterable, List, Optional
+from typing import Iterable
 
 import numpy as np
 import pandas as pd
-import scipy.sparse as sp
-from scipy.stats import hypergeom
 
-from tools.explorer_bundle.stats import bh_adjust
 
 EDGE_COLUMNS = ["source", "target", "weight"]
 
@@ -187,6 +179,26 @@ def _spread(xy: np.ndarray, min_dist: float = 0.9, iterations: int = 150, seed: 
     return xy
 
 
+MAX_DRAWN_EDGES = 20_000   # a plotted network beyond this is too heavy for the browser (~1.6 MB of figure)
+
+
+def strongest_edges(edges: pd.DataFrame, max_edges: int = MAX_DRAWN_EDGES) -> pd.DataFrame:
+    """At most ``max_edges`` of ``edges`` (``source, target, weight``), for drawing a network: every
+    node's strongest edge (largest |weight|) first, then every node's second strongest, and so on, the
+    last round filled by |weight|. Every node with an edge keeps at least its strongest one, unlike a
+    global top-N, which would spend the budget on the densest cluster. All edges when there are fewer."""
+    if edges is None or len(edges) <= max_edges:
+        return edges
+    w = edges["weight"].abs().to_numpy() if "weight" in edges else np.ones(len(edges))
+    idx = np.arange(len(edges))
+    ends = pd.DataFrame({"edge": np.concatenate([idx, idx]), "w": np.concatenate([w, w]),
+                         "node": np.concatenate([edges["source"].to_numpy(), edges["target"].to_numpy()])})
+    ends["rank"] = ends.groupby("node")["w"].rank(method="first", ascending=False)
+    best = ends.groupby("edge")["rank"].min().to_numpy()       # the edge's rank at whichever end ranks it higher
+    keep = np.lexsort((-w, best))[:max_edges]
+    return edges.iloc[np.sort(keep)].reset_index(drop=True)
+
+
 def adjacency(edges: pd.DataFrame) -> pd.DataFrame:
     """Both directions of every edge: ``feature_id, neighbor, weight``."""
     if edges is None or edges.empty:
@@ -194,113 +206,3 @@ def adjacency(edges: pd.DataFrame) -> pd.DataFrame:
     fwd = edges.rename(columns={"source": "feature_id", "target": "neighbor"})
     rev = edges.rename(columns={"target": "feature_id", "source": "neighbor"})
     return pd.concat([fwd, rev], ignore_index=True)[["feature_id", "neighbor", "weight"]]
-
-
-# ---- neighbour voting ---------------------------------------------------------------------
-
-def vote_background(long_ann: pd.DataFrame, network_nodes: Iterable[str]) -> Dict[str, dict]:
-    """Per annotation type: ``N`` = network features annotated with the type, ``K`` = per-term
-    counts among them, and ``members`` = the annotated feature set."""
-    nodes = set(map(str, network_nodes))
-    sub = long_ann[long_ann["feature_id"].isin(nodes)]
-    out = {}
-    for at, grp in sub.groupby("ann_type"):
-        members = set(grp["feature_id"])
-        out[at] = {"N": len(members), "K": grp.groupby("term_id")["feature_id"].nunique(), "members": members}
-    return out
-
-
-def votes_from_neighbors(neighbors: Iterable[str], long_ann: pd.DataFrame, background: Dict[str, dict],
-                         ann_types: Optional[List[str]] = None,
-                         weights: Optional[Dict[str, float]] = None) -> pd.DataFrame:
-    """Neighbour-voting test for one feature, given its neighbours.
-
-    For each annotation type, ``n`` = neighbours annotated with that type; for each term among
-    them, ``k`` = neighbours carrying it. ``p`` = P(X >= k), X ~ Hypergeometric(N, K, n).
-    ``supporting`` lists the neighbours that carry the term (strongest ``weights`` first, with the
-    weight shown when given). Returns ``ann_type, term_id, term_name, k, n, K, N, share, p,
-    supporting`` (no FDR: one feature).
-    """
-    nb = set(map(str, neighbors))
-    weights = weights or {}
-    sub = long_ann[long_ann["feature_id"].isin(nb)]
-    if ann_types is not None:
-        sub = sub[sub["ann_type"].isin(ann_types)]
-
-    def supporting(ids) -> str:
-        ids = sorted(set(ids), key=lambda f: (-weights.get(f, 0.0), f))
-        return "; ".join(f"{f} (r {weights[f]:.2f})" if f in weights else f for f in ids)
-
-    rows = []
-    for at, grp in sub.groupby("ann_type"):
-        bg = background.get(at)
-        if not bg:
-            continue
-        n = len(nb & bg["members"])
-        k = grp.groupby("term_id").agg(k=("feature_id", "nunique"), term_name=("term_name", "first"),
-                                       supporting=("feature_id", supporting)).reset_index()
-        k["ann_type"], k["n"], k["N"] = at, n, bg["N"]
-        k["K"] = k["term_id"].map(bg["K"]).fillna(k["k"]).astype(int)
-        rows.append(k)
-    cols = ["ann_type", "term_id", "term_name", "k", "n", "K", "N", "share", "p", "supporting"]
-    if not rows:
-        return pd.DataFrame(columns=cols)
-    df = pd.concat(rows, ignore_index=True)
-    df["share"] = df["k"] / df["n"].clip(lower=1)
-    df["p"] = hypergeom.sf(df["k"] - 1, df["N"], df["K"], df["n"])
-    return df[cols].sort_values("p").reset_index(drop=True)
-
-
-def neighbor_votes(edges: pd.DataFrame, network_nodes: pd.Index, long_ann: pd.DataFrame, ann_types,
-                   feature_dtype: pd.Series, max_terms_per_feature: int = 20) -> pd.DataFrame:
-    """Neighbour-voting test for every network feature that lacks a given annotation type.
-
-    ``ann_types``: objects with ``key`` and ``dtype_scope`` (a type limited to one data type
-    is only predicted for features of that data type). BH is applied within each annotation
-    type over all (feature, term) pairs tested (terms carried by at least one neighbour).
-    Only the ``max_terms_per_feature`` best terms per feature and type are kept.
-    Returns ``feature_id, ann_type, term_id, k, n, K, N, share, p, padj``.
-    """
-    nodes = pd.Index(network_nodes.astype(str))
-    cols = ["feature_id", "ann_type", "term_id", "k", "n", "K", "N", "share", "p", "padj"]
-    if len(edges) == 0 or len(nodes) == 0:
-        return pd.DataFrame(columns=cols)
-    e = edges[edges["source"].isin(nodes) & edges["target"].isin(nodes)]
-    i, j = nodes.get_indexer(e["source"]), nodes.get_indexer(e["target"])
-    adj = sp.csr_matrix((np.ones(2 * len(e)), (np.concatenate([i, j]), np.concatenate([j, i]))),
-                        shape=(len(nodes), len(nodes)))
-    adj.data[:] = 1.0
-    dtype = feature_dtype.reindex(nodes).to_numpy()
-    frames = []
-    for a in ann_types:
-        sub = long_ann[(long_ann["ann_type"] == a.key) & long_ann["feature_id"].isin(nodes)]
-        if sub.empty:
-            continue
-        terms = pd.Index(sub["term_id"].unique())
-        M = sp.csr_matrix((np.ones(len(sub)), (nodes.get_indexer(sub["feature_id"]), terms.get_indexer(sub["term_id"]))),
-                          shape=(len(nodes), len(terms)))
-        M.data[:] = 1.0
-        annotated = np.asarray(M.sum(axis=1)).ravel() > 0
-        N = int(annotated.sum())
-        K = np.asarray(M.sum(axis=0)).ravel()
-        cand = ~annotated & ((dtype == a.dtype_scope) if a.dtype_scope else np.ones(len(nodes), bool))
-        if not cand.any() or N < 2:
-            continue
-        ci = np.where(cand)[0]
-        C = (adj[ci] @ M).tocoo()                        # k per (candidate, term)
-        if C.nnz == 0:
-            continue
-        n = np.asarray(adj[ci] @ annotated.astype(float)).ravel()
-        df = pd.DataFrame({"row": C.row, "t": C.col, "k": C.data.astype(int)})
-        df["n"] = n[df["row"]].astype(int)
-        df["K"] = K[df["t"]].astype(int)
-        df["N"] = N
-        df["p"] = hypergeom.sf(df["k"] - 1, N, df["K"], df["n"])
-        df["padj"] = bh_adjust(df["p"].to_numpy())
-        df["share"] = df["k"] / df["n"].clip(lower=1)
-        df["feature_id"] = nodes[ci[df["row"]]]
-        df["term_id"] = terms[df["t"]]
-        df["ann_type"] = a.key
-        df = df.sort_values("p").groupby("feature_id", sort=False).head(max_terms_per_feature)
-        frames.append(df[cols])
-    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=cols)

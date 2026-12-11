@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 from functools import lru_cache
 from typing import Dict, List, Optional
@@ -11,10 +12,22 @@ import duckdb
 import numpy as np
 import pandas as pd
 
+from explorer import bait as bt
+from tools.design import INTERACTION_SEP, PAIR_SEP
 from tools.explorer_bundle import network as net
-from tools.explorer_bundle.stats import PAIR_SEP
 
-SUPPORTED_SCHEMA = 2
+SUPPORTED_SCHEMA = 9
+JOINT = "joint"
+# the one set test per kind of set (tools.explorer_bundle.build.SET_TEST)
+SET_TEST_OF = {"group": "fry", "term": "camera"}
+SET_TESTS = {"fry": "fry (self-contained, directional)", "camera": "camera (competitive)"}
+ID_COLUMNS = {"sample_id", "unique_group"}
+
+
+DTYPE_ORDER = ("tx", "px", "mx")   # genes, then proteins, then metabolites, wherever data types are listed
+# the run's own network, by grouping method: (name used in captions, label of its edge weights)
+OWN_NETWORKS = {"network_modules": ("correlation network", "r"),
+                "leiden_knn": ("cosine-similarity nearest-neighbour graph", "cosine")}
 
 
 def _read(bundle_dir: str, name: str, index: Optional[str] = None) -> pd.DataFrame:
@@ -27,8 +40,33 @@ def _read(bundle_dir: str, name: str, index: Optional[str] = None) -> pd.DataFra
     return df
 
 
+MAX_FAMILY_NODES = 150   # molecular-family view: the members nearest the feature (network hops) past this
+CONTEXT_COLUMNS = ["feature_id", "neighbor", "kind", "cosine", "gene_distance", "bp_gap", "same_strand"]
+
+
+def _context_adjacency(edges: pd.DataFrame) -> pd.DataFrame:
+    """Both directions of every context edge (molecular network, genome neighbourhood)."""
+    if edges is None or edges.empty:
+        return pd.DataFrame(columns=CONTEXT_COLUMNS)
+    fwd = edges.rename(columns={"source": "feature_id", "target": "neighbor"})
+    rev = edges.rename(columns={"target": "feature_id", "source": "neighbor"})
+    return pd.concat([fwd, rev], ignore_index=True)[CONTEXT_COLUMNS]
+
+
 def contrast_label(contrast: str) -> str:
-    return "all levels (F test)" if contrast == "omnibus" else contrast
+    """Readable name of a stored comparison label."""
+    if contrast == "omnibus":
+        return "all levels (F test)"
+    if contrast == "interaction":
+        return "interaction"
+    return contrast
+
+
+def reverse_label(label: str) -> str:
+    """``"a vs b | f=x"`` -> ``"b vs a | f=x"``."""
+    head, sep, cond = label.partition(" | ")
+    a, b = head.split(PAIR_SEP, 1)
+    return f"{b}{PAIR_SEP}{a}" + (f"{sep}{cond}" if sep else "")
 
 
 class Bundle:
@@ -54,9 +92,7 @@ class Bundle:
         self.eig = _read(d, "group_eigengenes", "group")
         self.term_eig = _read(d, "term_eigengenes", "entity_id")
         self.enrich = _read(d, "enrichment")
-        self.agree = _read(d, "agreement")
         self.feature_edges = _read(d, "feature_edges")
-        self.votes = _read(d, "discovery_votes")
         native_path = os.path.join(d, "native_structure.json")
         self.native = json.load(open(native_path)) if os.path.exists(native_path) else None
         self._assoc_path = os.path.join(d, "associations.parquet")
@@ -66,25 +102,74 @@ class Bundle:
 
         self.ann_types: List[Dict] = self.manifest.get("annotation_types", [])
         self.ann_label = {a["key"]: a["label"] for a in self.ann_types}
-        self.variables: List[str] = self.manifest.get("variables", [])
-        self.aliases: Dict[str, str] = self.manifest.get("variable_aliases", {})
-        self.var_types: Dict[str, str] = self.manifest.get("variable_types", {})
-        self.nesting: Dict[str, str] = self.manifest.get("nesting", {})
-        self.dtypes: List[str] = sorted(self.features["dtype"].dropna().unique().tolist())
+        self.detection = _read(d, "detection")
+        self._detection_by_feature = self.detection.groupby("feature_id") if len(self.detection) else None
+        # experimental design and the models fitted to it
+        self.design: Dict = self.manifest.get("design", {})
+        self.factor_types: Dict[str, str] = self.manifest.get("factor_types", {})
+        self.variables: List[str] = self.manifest.get("variables", [])        # tested: factors, interactions, contrast
+        self.comparisons: List[Dict] = self.manifest.get("comparisons", [])
+        self.models: Dict[str, Dict] = self.manifest.get("models", {})
+        self.set_info: Dict = self.manifest.get("set_tests", {})
+        self.term_covariation: Dict = self.manifest.get("term_covariation", {})
+        self.plot_variables: List[str] = self._plot_variables()
+        present = set(self.features["dtype"].dropna())
+        self.dtypes: List[str] = [d for d in DTYPE_ORDER if d in present] + sorted(present - set(DTYPE_ORDER))
+        for table in (self.groups, self.terms):   # features per data type, the number of types and a label
+            for ds in self.dtypes:
+                table[f"n_{ds}"] = table[f"n_{ds}"].fillna(0).astype(int) if f"n_{ds}" in table else 0
+            table["n_dtypes"] = (table[[f"n_{ds}" for ds in self.dtypes]] > 0).sum(axis=1) if len(table) else 0
+            table["composition"] = self.composition(table)
         self.fdr = float(self.manifest.get("config", {}).get("fdr", 0.05))
         self._ann_by_feature = self.ann.groupby("feature_id") if not self.ann.empty else None
         self._members = self.features.dropna(subset=["group"]).groupby("group").groups
         self._search = self._build_search_index()
         net_info = self.manifest.get("network", {})
         self.network_kind: str = net_info.get("kind", "knn")
+        self.network_name, self.edge_weight_label = (
+            OWN_NETWORKS.get(self.manifest.get("grouping_method"), ("network", "weight")) if self.network_kind == "real"
+            else ("derived nearest-neighbour network", "r"))
         self.network_nodes = self.features.index[self.features["x"].notna()]
-        self.adj = net.adjacency(self.feature_edges)
-        e = self.feature_edges
-        # every edge joins two different data types (e.g. correlation computed tx-vs-mx only)
-        self.bipartite = bool(len(e)) and bool((e["source"].str.split("_").str[0] !=
-                                                 e["target"].str.split("_").str[0]).all())
+        self.adj = net.adjacency(self.feature_edges)                       # every edge: neighbours, degree
+        self.drawn_edges = net.strongest_edges(self.feature_edges)            # the subset the network plot draws
         self._adj_by_feature = self.adj.groupby("feature_id") if len(self.adj) else None
-        self.vote_bg = net.vote_background(self.ann, self.network_nodes)
+        dup = self.features.get("duplicate_of", pd.Series("", index=self.features.index)).fillna("")
+        self.duplicates = set(self.features.index[dup.astype(str) != ""])
+        self.seed = int(self.manifest.get("config", {}).get("seed", 0))
+        # shared latent factors (MOFA+)
+        self.latent: Dict = self.manifest.get("latent_factors") or {"available": False}
+        self.factor_scores = _read(d, "factors", "sample_id")
+        self.factor_weights = _read(d, "factor_weights")
+        self.factor_design = _read(d, "factor_design")
+        self.factor_sets = _read(d, "factor_sets")         # camera of terms on the weights
+        self.factor_groups = _read(d, "factor_groups")     # data-driven groups, descriptive
+        self._weights_by_feature = self.factor_weights.groupby("feature_id") if len(self.factor_weights) else None
+        # context, display only: molecular families (mx) and genome neighbourhoods (tx/px)
+        self.context_edges = _read(d, "context_edges")
+        self.gene_coords = _read(d, "gene_coords")
+        self.genomic_window = int(self.manifest.get("config", {}).get("genomic_window", 10))
+        self.ctx_adj = _context_adjacency(self.context_edges)
+        self._ctx_by_feature = self.ctx_adj.groupby("feature_id") if len(self.ctx_adj) else None
+        fam = self.features["mol_family"] if "mol_family" in self.features.columns else pd.Series(dtype=object)
+        self._families = fam.dropna().groupby(fam.dropna()).groups if fam.notna().any() else {}
+        self._gene_pos = (self.gene_coords.drop_duplicates("feature_id").set_index("feature_id")
+                          if len(self.gene_coords) else pd.DataFrame())
+        self._genes_by_seq = ({s: g.sort_values(["rank", "feature_id"]) for s, g in self.gene_coords.groupby("seqid")}
+                              if len(self.gene_coords) else {})
+
+    def _plot_variables(self) -> List[str]:
+        """Sample metadata columns to plot by: the design factors first, then the other columns that
+        describe samples (not IDs, not constant)."""
+        out = [f for f in self.design.get("factors", []) if f in self.sample_meta.columns or f in self.samples.columns]
+        n = len(self.sample_meta)
+        for c in self.sample_meta.columns:
+            if c in out or c in ID_COLUMNS or str(c).startswith("Unnamed"):
+                continue
+            nun = self.sample_meta[c].nunique(dropna=True)
+            if nun < 2 or (n > 2 and nun == n and not pd.api.types.is_numeric_dtype(self.sample_meta[c])):
+                continue
+            out.append(c)
+        return out
 
     # ---- identity ------------------------------------------------------------------------
     @property
@@ -113,27 +198,25 @@ class Bundle:
     def _build_search_index(self) -> pd.DataFrame:
         parts = []
         f = self.features
-        parts.append(pd.DataFrame({
-            "value": "feature:" + f.index, "kind": "feature",
-            "label": [f"Feature · {fid}" + (f" · {n}" if isinstance(n, str) and n else "")
-                      for fid, n in zip(f.index, f["display_name"])],
-        }))
+        flabel = [f"Feature · {fid}" + (f" · {n}" if isinstance(n, str) and n else "")
+                  for fid, n in zip(f.index, f["display_name"])]
+        parts.append(pd.DataFrame({"value": "feature:" + f.index, "kind": "feature", "spans": True,
+                                   "label": flabel, "hay": flabel}))
         t = self.terms
         if not t.empty:
-            parts.append(pd.DataFrame({
-                "value": "term:" + t.index, "kind": "term",
-                "label": [f"{self.ann_label.get(a, a)} · {tid}" + (f" · {n}" if isinstance(n, str) and n and n != tid
-                                                                  else "") + f"  ({nf} features)"
-                          for a, tid, n, nf in zip(t["ann_type"], t["term_id"], t["term_name"], t["n_features"])],
-            }))
-        g = self.groups
-        parts.append(pd.DataFrame({
-            "value": "group:" + g.index, "kind": "group",
-            "label": [f"Group · {gid} ({s} features)" + (f" · {tt}" if isinstance(tt, str) else "")
-                      for gid, s, tt in zip(g.index, g["size"], g.get("top_term", pd.Series(index=g.index)))],
-        }))
+            tlabel = [f"{self.ann_label.get(a, a)} · {tid}" + (f" · {n}" if isinstance(n, str) and n and n != tid
+                                                              else "")
+                      for a, tid, n in zip(t["ann_type"], t["term_id"], t["term_name"])]
+            parts.append(pd.DataFrame({"value": "term:" + t.index, "kind": "term",
+                                       "spans": (t["n_dtypes"] > 1).to_numpy(), "hay": tlabel,
+                                       "label": [f"{lab}  ({c})" for lab, c in zip(tlabel, t["composition"])]}))
+        g = self.groups      # groups are found by ID only: they are never named after a term
+        parts.append(pd.DataFrame({"value": "group:" + g.index, "kind": "group",
+                                   "spans": (g["n_dtypes"] > 1).to_numpy(),
+                                   "label": [f"Group · {gid} ({c})" for gid, c in zip(g.index, g["composition"])],
+                                   "hay": [f"Group · {gid}" for gid in g.index]}))
         idx = pd.concat(parts, ignore_index=True)
-        idx["hay"] = idx["label"].str.lower()
+        idx["hay"] = idx["hay"].str.lower()     # searched without the per-data-type counts
         idx["rank"] = idx["kind"].map({"group": 0, "term": 1, "feature": 2})
         # browse order for the lists shown before typing
         size = pd.Series(np.nan, index=idx.index)
@@ -148,12 +231,15 @@ class Bundle:
         return idx
 
     def search(self, query: str, kinds: Optional[List[str]] = None, limit: int = 60,
-               ann_type: Optional[str] = None) -> List[Dict]:
-        """Token search over features, groups and terms; ``ann_type`` restricts terms to one annotation type."""
+               ann_type: Optional[str] = None, spanning: bool = False) -> List[Dict]:
+        """Token search over features, groups and terms; ``ann_type`` restricts terms to one annotation type,
+        ``spanning`` groups and terms to those with features of more than one data type."""
         if not query or len(query.strip()) < 2:
             return []
         q = query.strip().lower()
         idx = self._search if not kinds else self._search[self._search["kind"].isin(kinds)]
+        if spanning:
+            idx = idx[idx["spans"]]
         if ann_type:
             idx = idx[idx["value"].str.startswith(f"term:{ann_type}::")]
         mask = None
@@ -169,14 +255,17 @@ class Bundle:
     DEFAULT_LIMIT = 1000
 
     def default_options(self, kinds: Optional[List[str]] = None, ann_type: Optional[str] = None,
-                        limit: int = DEFAULT_LIMIT, strip_kind: bool = False) -> List[Dict]:
+                        limit: int = DEFAULT_LIMIT, strip_kind: bool = False, spanning: bool = False) -> List[Dict]:
         """What a search dropdown shows before anything is typed: groups (largest first), terms (most
         features first) and features (grouped, most typical first), up to ``limit`` options, ending
         with a disabled hint when more can be found by typing. ``strip_kind`` returns bare values
-        (``kegg_module::M00001`` rather than ``term:kegg_module::M00001``)."""
+        (``kegg_module::M00001`` rather than ``term:kegg_module::M00001``); ``spanning`` keeps only the
+        groups and terms with features of more than one data type."""
         idx = self._default_order
         if kinds:
             idx = idx[idx["kind"].isin(kinds)]
+        if spanning:
+            idx = idx[idx["spans"]]
         if ann_type:
             idx = idx[idx["value"].str.startswith(f"term:{ann_type}::")]
         total = len(idx)
@@ -193,8 +282,32 @@ class Bundle:
         if kind == "term" or (kind is None and "::" in key):
             return f"{self.ann_label.get(key.split('::', 1)[0], '')} · {self.term_label(key, 110)}".strip(" ·")
         if kind == "group" or (kind is None and key in self.groups.index):
-            return f"Group · {key}"
+            return f"Group · {key} ({self.groups.at[key, 'composition']})" if key in self.groups.index \
+                else f"Group · {key}"
         return self.feature_label(key)
+
+    def drawn_edges_text(self) -> str:
+        """How many of the network's edges the plot draws, when it draws a subset ('' when it draws all)."""
+        n, shown = len(self.feature_edges), len(self.drawn_edges)
+        if shown >= n:
+            return ""
+        return (f" To keep the plot responsive it draws {shown:,} of the {n:,} edges: every feature's strongest edges "
+                "first (its strongest, then its second strongest, ...). Positions, groups, degree and neighbours use "
+                "all edges.")
+
+    def composition(self, table: pd.DataFrame) -> pd.Series:
+        """Features per data type of each row of a group or term table, e.g. '291 tx · 109 mx' (data types
+        without features left out)."""
+        cols = [f"n_{d}" for d in self.dtypes]
+        if not len(table):
+            return pd.Series(dtype=str, index=table.index)
+        counts = table[cols].to_numpy(dtype=int)
+        return pd.Series([" · ".join(f"{n:,} {d}" for d, n in zip(self.dtypes, row) if n > 0) for row in counts],
+                         index=table.index)
+
+    def composition_columns(self) -> List[tuple]:
+        """Grid columns of the features per data type (``n_tx``, ``n_mx``, ...), sortable."""
+        return [(f"n_{d}", d, "int", 70) for d in self.dtypes]
 
     def with_current(self, opts: List[Dict], current, strip_kind: bool = False) -> List[Dict]:
         """Make sure the selected value(s) are among the options, with readable labels."""
@@ -226,40 +339,140 @@ class Bundle:
         at, tid = entity_id.split("::", 1)
         return self.enrich[(self.enrich["ann_type"] == at) & (self.enrich["term_id"] == tid)]
 
+    # ---- design ------------------------------------------------------------------------------
+    def variable_label(self, variable: str) -> str:
+        if variable == "contrast":
+            return "named contrasts (design.contrasts)"
+        if INTERACTION_SEP in variable:
+            return f"{variable} (interaction)"
+        if self.factor_types.get(variable) == "continuous":
+            return f"{variable} (continuous)"
+        return variable
+
+    def variable_options(self) -> List[Dict]:
+        """Tested design variables (factors, interactions, named contrasts)."""
+        return [{"label": self.variable_label(v), "value": v} for v in self.variables]
+
+    def plot_variable_options(self) -> List[Dict]:
+        return [{"label": v, "value": v} for v in self.plot_variables]
+
+    def split_variable_options(self, frame: Optional[pd.DataFrame] = None) -> List[Dict]:
+        """Categorical metadata variables (2-12 levels) of ``frame`` (default: the integrated matrix's
+        columns), to split a profile by a second variable."""
+        frame = frame if frame is not None else self.samples
+        out = []
+        for v in self.plot_variables:
+            if v not in frame.columns or self.factor_types.get(v) == "continuous":
+                continue
+            col = frame[v].dropna()
+            n = col.nunique()
+            if 2 <= n <= 12 and not (pd.api.types.is_numeric_dtype(col) and n > 8):
+                out.append({"label": v, "value": v})
+        return out
+
+    def comparisons_for(self, variable: str) -> List[Dict]:
+        return [c for c in self.comparisons if c["variable"] == variable]
+
+    def comparison(self, variable: str, label: str) -> Optional[Dict]:
+        return next((c for c in self.comparisons if c["variable"] == variable and c["label"] == label), None)
+
+    def comparison_options(self, variable: str) -> List[Dict]:
+        out = []
+        for c in self.comparisons_for(variable):
+            text = contrast_label(c["label"])
+            if c["label"] == "interaction":
+                text += (f": {c['meaning']}" if c["kind"] == "t" and c.get("meaning")
+                         else f" (F test, {c['df']} df)")
+            out.append({"label": text, "value": c["label"]})
+        return out
+
+    def comparison_notes(self, variable: str, label: str, sign: int = 1, entity: str = "feature") -> List[str]:
+        """Plain-language notes for one comparison: what the effect is, and how it is replicated when
+        it compares repeated-measures units (e.g. cultures) rather than samples."""
+        c = self.comparison(variable, label)
+        if not c:
+            return []
+        notes = []
+        m = c.get("meaning") or ""
+        inter = re.match(r"^\((.+) minus (.+) at (.+)\) minus \(.+ at (.+)\)$", m)
+        if c.get("named"):
+            pass
+        elif inter:
+            a, b, hi, lo = inter.groups()
+            notes.append(f"Effect = {m}. Positive: the {a} minus {b} difference is larger at {hi} than at {lo}.")
+        elif c["kind"] == "t" and " minus " in m:
+            head, sep, cond = m.partition(" at ")
+            a, b = head.split(" minus ", 1)
+            if sign < 0:
+                a, b = b, a
+            scale = "factor score" if entity == "factor" else "log2 scale"
+            notes.append(f"Effect = {a} minus {b}{' at ' + cond if sep else ''} ({scale}). Positive: higher in {a}.")
+        elif m:
+            notes.append(f"Effect = {m}.")
+        same: Dict[tuple, List[str]] = {}            # one note for the data types with the same units
+        for ds, rep in (c.get("between_units") or {}).items():
+            units = rep.get("units")
+            if units:
+                units = units[::-1] if sign < 0 else units
+                side = f"{units[0]} vs {units[1]} units"
+            else:
+                side = f"{rep['n_units']} units in all"
+            same.setdefault((rep["block"], side), []).append(ds)
+        for (block, side), dss in same.items():
+            notes.append(f"{' and '.join(dss)}: this effect is replicated by {block} units ({side}), not by samples: "
+                         "repeated samples of one unit are not independent replicates.")
+        return notes
+
+    def is_pairwise(self, variable: str, label: str) -> bool:
+        """A 1-df comparison of two levels whose direction can be reversed."""
+        c = self.comparison(variable, label)
+        return bool(c) and c["kind"] == "t" and variable != "contrast" and PAIR_SEP in label.partition(" | ")[0]
+
+    def adjusted_for(self, variable: str) -> List[str]:
+        """Design factors other than those in ``variable`` (comparisons are adjusted for them)."""
+        own = set(variable.split(INTERACTION_SEP)) if variable != "contrast" else set(self.design.get("factors", []))
+        return [f for f in self.design.get("factors", []) if f not in own]
+
+    def effect_axis_label(self, entity_type: str, variable: str, label: str) -> str:
+        if entity_type == "factor":
+            base = "factor score slope (per unit)" if "slope" in label else "factor score difference"
+        elif entity_type == "feature":
+            base = "slope (log2 per unit)" if "slope" in label else "log2 FC"
+        else:
+            base = "mean member slope (log2 per unit)" if "slope" in label else "mean member log2 FC"
+        adj = self.adjusted_for(variable)
+        return f"{base}: {label}" + (f" (adjusted for {', '.join(adj)})" if adj else "")
+
+    def model_lines(self) -> List[str]:
+        """One line per data type: method, formula, samples, block and its correlation, prior df."""
+        formula = self.design.get("formula", "")
+        lines = []
+        for ds, m in self.models.items():
+            block = (f"block {m['block']} ({m.get('n_blocks')} units, within-block correlation "
+                     f"{m['block_correlation']:.2f})") if m.get("block") else "no repeated-measures block"
+            prior = f", prior df {m['df_prior']:.1f}" if m.get("df_prior") is not None else ""
+            lines.append(f"{ds}: {m.get('method')} · {formula.split('  (')[0]} · {m.get('n_samples')} samples, "
+                         f"{m.get('n_features'):,} features · {block}{prior}")
+        return lines
+
+    def set_dtypes(self) -> List[str]:
+        """Data types of the set tests: ``joint`` first when the joint test was run."""
+        return ([JOINT] if self.set_info.get("joint") else []) + list(self.models)
+
     # ---- associations (DuckDB) ----------------------------------------------------------------
     def _query(self, sql: str, params: list) -> pd.DataFrame:
         with self._lock:
             return self._db.execute(sql, params).fetchdf()
 
-    def canonical(self, variable: str) -> str:
-        """Variables with the same partition as another are tested once, under the first name."""
-        return self.aliases.get(variable, variable)
-
-    def variable_options(self) -> List[Dict]:
-        return [{"label": f"{v} (same grouping as {self.aliases[v]})" if v in self.aliases else v, "value": v}
-                for v in self.variables]
-
     @lru_cache(maxsize=64)
     def contrasts(self, entity_type: str, variable: str) -> List[str]:
         df = self._query("SELECT DISTINCT contrast FROM assoc WHERE entity_type = ? AND variable = ? ORDER BY contrast",
-                         [entity_type, self.canonical(variable)])
+                         [entity_type, variable])
         return df["contrast"].tolist()
 
-    @lru_cache(maxsize=64)
-    def comparison_levels(self, entity_type: str, variable: str) -> List[str]:
-        """Levels that appear in pairwise comparisons, in the variable's natural order."""
-        levels = set()
-        for c in self.contrasts(entity_type, variable):
-            if PAIR_SEP in c:
-                levels.update(c.split(PAIR_SEP, 1))
-        try:
-            return sorted(levels, key=lambda v: float(v))
-        except ValueError:
-            return sorted(levels)
-
     def resolve_pair(self, entity_type: str, variable: str, a: str, b: str):
-        """``(stored contrast, sign)``: comparisons are stored once per pair; ``sign = -1`` when
-        the request is the reverse of the stored direction."""
+        """``(stored contrast, sign)``: pairwise comparisons are stored once per pair; ``sign = -1``
+        when the request is the reverse of the stored direction."""
         cs = set(self.contrasts(entity_type, variable))
         if f"{a}{PAIR_SEP}{b}" in cs:
             return f"{a}{PAIR_SEP}{b}", 1
@@ -270,14 +483,14 @@ class Bundle:
     def associations_for(self, entity_type: str, entity_id: str) -> pd.DataFrame:
         df = self._query("SELECT * FROM assoc WHERE entity_type = ? AND entity_id = ? ORDER BY p",
                          [entity_type, entity_id])
-        df["contrast"] = df["contrast"].map(contrast_label)
+        df["comparison"] = df["contrast"].map(contrast_label)
         return df
 
     def association_table(self, entity_type: str, variable: str, contrast: str, sign: int = 1,
                           test: Optional[str] = None, ann_type: Optional[str] = None,
                           dtype: Optional[str] = None) -> pd.DataFrame:
         sql = "SELECT * FROM assoc WHERE entity_type = ? AND variable = ? AND contrast = ?"
-        params: list = [entity_type, self.canonical(variable), contrast]
+        params: list = [entity_type, variable, contrast]
         if test:
             sql += " AND test = ?"
             params.append(test)
@@ -290,9 +503,136 @@ class Bundle:
         df = self._query(sql, params)
         if sign == -1 and len(df):
             df[["effect", "statistic"]] = -df[["effect", "statistic"]]
-            a, b = contrast.split(PAIR_SEP, 1)
-            df["contrast"] = f"{b}{PAIR_SEP}{a}"
+            df["contrast"] = reverse_label(contrast)
         return df
+
+    # ---- shared latent factors -----------------------------------------------------------------
+    @property
+    def factors_available(self) -> bool:
+        return bool(self.latent.get("available")) and not self.factor_scores.empty
+
+    @property
+    def factor_names(self) -> List[str]:
+        return [f["factor"] for f in self.latent.get("factors", [])] if self.factors_available else []
+
+    def factor_info(self, factor: str) -> Dict:
+        return next((f for f in self.latent.get("factors", []) if f["factor"] == factor), {})
+
+    def factor_label(self, factor: str) -> str:
+        """``LF1 · shared`` (``LF3 · tx-specific``)."""
+        cls = self.factor_info(factor).get("factor_class")
+        return f"{factor} · {cls}" if cls else factor
+
+    def factor_options(self) -> List[Dict]:
+        return [{"label": self.factor_label(f), "value": f} for f in self.factor_names]
+
+    def factor_summary(self) -> pd.DataFrame:
+        """One row per factor: class, stability, variance explained per data type and in total, design
+        R2, strongest design association and the number of terms that load on it significantly."""
+        rows = []
+        dtypes = self.latent.get("dtypes", [])
+        for f in self.latent.get("factors", []) if self.factors_available else []:
+            r2 = f.get("r2", {})
+            best = (f"{f['best_variable']}: {contrast_label(f['best_contrast'])}"
+                    if f.get("best_variable") else None)
+            rows.append({"factor": f["factor"], "factor_class": f.get("factor_class"), "stability": f.get("stability"),
+                         **{f"r2_{ds}": r2.get(ds) for ds in dtypes},
+                         "r2_total": float(np.nansum([r2.get(ds, np.nan) for ds in dtypes])) if dtypes else None,
+                         "design_r2": f.get("design_r2"), "best_association": best, "best_padj": f.get("best_padj"),
+                         "n_terms_significant": f.get("n_terms_significant", 0)})
+        return pd.DataFrame(rows)
+
+    def factor_weights_for(self, factor: str, dtype: Optional[str] = None, top: Optional[int] = None) -> pd.DataFrame:
+        """Weights of one factor, largest |weight| first (within each data type)."""
+        w = self.factor_weights
+        if w.empty:
+            return w
+        w = w[w["factor"] == factor]
+        if dtype:
+            w = w[w["dtype"] == dtype]
+        w = w.sort_values(["dtype", "rank"])
+        if top:
+            w = w[w["rank"] <= top]
+        return w
+
+    def factor_sets_for(self, factor: str, dtype: Optional[str] = None, entity_type: Optional[str] = None,
+                        ann_type: Optional[str] = None) -> pd.DataFrame:
+        s = self.factor_sets
+        if s.empty:
+            return s
+        s = s[s["factor"] == factor]
+        if dtype:
+            s = s[s["dtype"] == dtype]
+        if entity_type:
+            s = s[s["entity_type"] == entity_type]
+        if ann_type:
+            s = s[s["entity_id"].str.startswith(ann_type + "::")]
+        return s.sort_values("p")
+
+    def factor_groups_for(self, factor: str, dtype: Optional[str] = None) -> pd.DataFrame:
+        """Data-driven groups on one factor, strongest |r| first (descriptive, no test)."""
+        g = self.factor_groups
+        if g.empty:
+            return g
+        g = g[g["factor"] == factor]
+        if dtype:
+            g = g[g["dtype"] == dtype]
+        return g.reindex(g["r"].abs().sort_values(ascending=False).index)
+
+    def factor_design_for(self, factor: str) -> pd.DataFrame:
+        d = self.factor_design
+        return d[d["factor"] == factor] if len(d) else d
+
+    def feature_factor_weights(self, fid: str) -> pd.DataFrame:
+        """``factor, factor_class, weight, weight_std, rank`` of one feature (empty when it was not a
+        MOFA+ input)."""
+        if self._weights_by_feature is None or fid not in self._weights_by_feature.groups:
+            return pd.DataFrame(columns=["factor", "factor_class", "weight", "weight_std", "rank"])
+        w = self._weights_by_feature.get_group(fid)
+        return w.assign(factor_class=w["factor"].map(lambda f: self.factor_info(f).get("factor_class")))
+
+    # ---- features: detection ---------------------------------------------------------------------
+    def detection_for(self, fid: str) -> pd.DataFrame:
+        if self._detection_by_feature is None or fid not in self._detection_by_feature.groups:
+            return pd.DataFrame(columns=["condition", "rate"])
+        return self._detection_by_feature.get_group(fid)[["condition", "rate"]]
+
+    # ---- bait -> co-varying features (computed live) ----------------------------------------------
+    def bait(self, value: str) -> Optional[bt.Bait]:
+        """``term:<entity_id>``, ``group:<group>`` or ``feature:<feature_id>``. Members of a term or group
+        exclude duplicate measurements of one compound."""
+        kind, _, key = (value or "").partition(":")
+        if kind == "feature":
+            return bt.feature_bait(self.z, key)
+        if kind in ("term", "group"):
+            members = self.bait_members(kind, key)
+            return bt.set_bait(self.z, key, [f for f in members if f not in self.duplicates], kind)
+        return None
+
+    def bait_members(self, kind: str, key: str) -> List[str]:
+        """Every feature of a term or group (duplicates and features outside the integrated data included)."""
+        if kind == "term" and key in self.terms.index:
+            return list(self.term_members(key).index)
+        if kind == "group" and key in self.groups.index:
+            return list(self.group_members(key).index)
+        return []
+
+    @lru_cache(maxsize=32)
+    def bait_ranking(self, value: str, absolute: bool = False):
+        """``(bait, ranking, yardstick)``: every integrated feature scored against the bait's profile
+        (``explorer.bait.rank_against_profile``), and for a term or group the leave-one-out yardstick of
+        its members against every feature that is neither a member nor a duplicate of another feature."""
+        bait = self.bait(value)
+        if bait is None:
+            return None, None, None
+        ranking = bt.rank_against_profile(self.z, bait.profile, absolute)
+        yard = None
+        if bait.kind in ("term", "group"):
+            carriers = set(self.bait_members(bait.kind, bait.key)) | self.duplicates
+            bg = ranking.loc[~ranking["feature_id"].isin(carriers), "r"].to_numpy(dtype=float)
+            yard = bt.held_out_members(self.z, bait.members, bait.profile, np.abs(bg) if absolute else bg,
+                                       absolute, seed=self.seed)
+        return bait, ranking, yard
 
     # ---- network ---------------------------------------------------------------------------
     def neighbors(self, fid: str) -> pd.DataFrame:
@@ -301,30 +641,110 @@ class Bundle:
             return pd.DataFrame(columns=["neighbor", "weight"])
         return self._adj_by_feature.get_group(fid)[["neighbor", "weight"]]
 
-    def neighbors_of_set(self, ids) -> pd.DataFrame:
-        """Edges from any feature in ``ids`` to features outside it: ``feature_id, neighbor, weight``."""
-        ids = set(ids)
-        a = self.adj
-        return a[a["feature_id"].isin(ids) & ~a["neighbor"].isin(ids)]
+    # ---- context (display only): molecular network and genome neighbourhood ------------------------
+    @property
+    def has_molecular_context(self) -> bool:
+        return bool(self._families)
+
+    @property
+    def has_genomic_context(self) -> bool:
+        return len(self.gene_coords) > 0
+
+    @property
+    def has_formulas(self) -> bool:
+        """Any metabolite has a predicted formula (missing text is '' in the bundle)."""
+        return "formula" in self.features.columns and bool(self.features["formula"].fillna("").ne("").any())
+
+    def context_kind(self, fid: str) -> Optional[str]:
+        """'molecular' (in a molecular family), 'genomic' (has genome coordinates) or None."""
+        if fid in self._gene_pos.index:
+            return "genomic"
+        if "mol_family" in self.features.columns and fid in self.features.index and \
+                isinstance(self.features.at[fid, "mol_family"], str):
+            return "molecular"
+        return None
+
+    def context_neighbors(self, fid: str, kind: Optional[str] = None) -> pd.DataFrame:
+        """A feature's molecular-network neighbours and/or genome neighbours (within ``genomic_window`` genes)."""
+        if self._ctx_by_feature is None or fid not in self._ctx_by_feature.groups:
+            return pd.DataFrame(columns=CONTEXT_COLUMNS)
+        nb = self._ctx_by_feature.get_group(fid)
+        return nb[nb["kind"] == kind] if kind else nb
+
+    def context_links(self, ids, anchors) -> pd.Series:
+        """Per feature of ``ids``: how many ``anchors`` are its molecular-network or genome neighbours."""
+        ids = pd.Index(ids)
+        if not len(self.ctx_adj) or not len(ids):
+            return pd.Series(0, index=ids, dtype=int)
+        sub = self.ctx_adj[self.ctx_adj["feature_id"].isin(ids) & self.ctx_adj["neighbor"].isin(set(anchors))]
+        return sub.groupby("feature_id")["neighbor"].nunique().reindex(ids).fillna(0).astype(int)
+
+    def annotated_context(self, ids, limit: int = 3) -> pd.Series:
+        """Per feature of ``ids``: its annotated molecular-network / genome neighbours, as names ('' when none)."""
+        ids = pd.Index(ids)
+        if not len(self.ctx_adj) or not len(ids):
+            return pd.Series("", index=ids, dtype=object)
+        sub = self.ctx_adj[self.ctx_adj["feature_id"].isin(ids)]
+        sub = sub[sub["neighbor"].map(self.features["is_annotated"]).eq(True)]
+        if sub.empty:
+            return pd.Series("", index=ids, dtype=object)
+        names = self.features["display_name"].reindex(sub["neighbor"]).fillna("").to_numpy()
+        sub = sub.assign(name=[n if n else f for n, f in zip(names, sub["neighbor"])])
+        sub = sub.sort_values(["feature_id", "kind", "gene_distance", "cosine"], ascending=[True, True, True, False])
+
+        def text(g):
+            vals = list(dict.fromkeys(g))
+            return "; ".join(v[:40] for v in vals[:limit]) + (f" (+{len(vals) - limit})" if len(vals) > limit else "")
+        return sub.groupby("feature_id")["name"].agg(text).reindex(ids).fillna("")
+
+    def molecular_family(self, fid: str):
+        """``(members, edges, n_total)`` of the feature's molecular family: past ``MAX_FAMILY_NODES`` members,
+        those nearest the feature in network hops, and the network edges among the members drawn."""
+        fam = self.features.at[fid, "mol_family"] if "mol_family" in self.features.columns else None
+        if not isinstance(fam, str):
+            return [], pd.DataFrame(columns=["source", "target", "cosine"]), 0
+        members = list(self._families.get(fam, []))
+        e = self.context_edges[(self.context_edges["kind"] == "molecular") &
+                               self.context_edges["source"].isin(set(members))][["source", "target", "cosine"]]
+        n_total = len(members)
+        if n_total > MAX_FAMILY_NODES:
+            nbrs: Dict[str, List[str]] = {}
+            for a, c in e[["source", "target"]].itertuples(index=False):
+                nbrs.setdefault(a, []).append(c)
+                nbrs.setdefault(c, []).append(a)
+            order, seen, frontier = [fid], {fid}, [fid]
+            while frontier and len(order) < MAX_FAMILY_NODES:
+                nxt = []
+                for node in frontier:
+                    for m in sorted(nbrs.get(node, [])):
+                        if m not in seen:
+                            seen.add(m)
+                            order.append(m)
+                            nxt.append(m)
+                frontier = nxt
+            members = order[:MAX_FAMILY_NODES]
+            keep = set(members)
+            e = e[e["source"].isin(keep) & e["target"].isin(keep)]
+        return members, e.reset_index(drop=True), n_total
+
+    def locus_window(self, fid: str, window: Optional[int] = None) -> pd.DataFrame:
+        """The GFF genes within ``window`` genes (default ``genomic_window``) either side of a gene feature,
+        on its sequence, in genome order (empty when the feature has no coordinates)."""
+        if fid not in self._gene_pos.index:
+            return pd.DataFrame(columns=self.gene_coords.columns)
+        w = self.genomic_window if window is None else int(window)
+        pos = self._gene_pos.loc[fid]
+        seq = self._genes_by_seq[pos["seqid"]]
+        r = int(pos["rank"])
+        return seq[(seq["rank"] >= r - w) & (seq["rank"] <= r + w)].reset_index(drop=True)
 
     # ---- metadata helpers ------------------------------------------------------------------
     def levels(self, variable: str, frame: Optional[pd.DataFrame] = None) -> List:
-        s = (frame if frame is not None else self.samples)[variable].dropna()
+        frame = frame if frame is not None else self.samples
+        if variable not in frame.columns:
+            return []
+        s = frame[variable].dropna()
         try:
             return sorted(s.unique(), key=lambda v: float(v))
         except (TypeError, ValueError):
             return sorted(s.unique(), key=str)
-
-    def correlated_features(self, fid: str, candidates: List[str], top: int = 15) -> pd.Series:
-        if fid not in self.z.index:
-            return pd.Series(dtype=float)
-        cand = [c for c in candidates if c in self.z.index and c != fid]
-        if not cand:
-            return pd.Series(dtype=float)
-        A = self.z.loc[cand].to_numpy(dtype=float)
-        b = self.z.loc[fid].to_numpy(dtype=float)
-        Ac = A - A.mean(axis=1, keepdims=True)
-        bc = b - b.mean()
-        with np.errstate(divide="ignore", invalid="ignore"):
-            r = Ac @ bc / np.sqrt((Ac ** 2).sum(axis=1) * (bc ** 2).sum())
-        return pd.Series(r, index=cand).dropna().sort_values(ascending=False).head(top)

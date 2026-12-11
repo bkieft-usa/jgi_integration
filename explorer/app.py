@@ -10,22 +10,24 @@ from dash import ALL, MATCH, Dash, Input, Output, State, ctx, dcc, html, no_upda
 
 from explorer import components as ui
 from explorer.data import Bundle
-from explorer.pages import associations, discovery, enrichment, feature, groups, methods, overview, terms
+from explorer.pages import associations, comparison, discovery, factors, feature, groups, methods, overview, terms
 
 PAGES = {
     "/": ("Overview", overview),
     "/associations": ("Feature-Metadata Associations", associations),
     "/groups": ("Data-Driven Groupings", groups),
     "/terms": ("Knowledge-Driven Groupings", terms),
-    "/enrichment": ("Knowledge-to-Data Comparison", enrichment),
-    "/discovery": ("Unannotated Feature Discovery", discovery),
+    "/comparison": ("Knowledge-to-Data Comparison", comparison),
+    "/factors": ("Latent Factors", factors),
+    "/discovery": ("Find Co-varying Features", discovery),
     "/methods": ("Methods", methods),
     "/feature": ("Features", feature),
 }
 # Component IDs on each tab start with its prefix (used to clear one tab's remembered values).
 PAGE_ID_PREFIX = {"/": "ov-", "/associations": "as-", "/feature": "ft-", "/groups": "gr-", "/terms": "tm-",
-                  "/enrichment": "en-", "/discovery": "dc-", "/methods": "me-"}
-NAV_ORDER = ["/", "/associations", "/feature", "/groups", "/terms", "/enrichment", "/discovery", "/methods"]
+                  "/comparison": "kc-", "/factors": "lf-", "/discovery": "dc-", "/methods": "me-"}
+# in the order of the questions the explorer answers (Methods: "What each page answers")
+NAV_ORDER = ["/", "/associations", "/groups", "/factors", "/terms", "/discovery", "/comparison", "/feature", "/methods"]
 
 
 def _navbar(b: Bundle) -> html.Div:
@@ -62,7 +64,8 @@ def _sidebar(b: Bundle) -> html.Div:
         html.Div([
             html.Div(f"{b.manifest.get('grouping_method') or 'unknown'} grouping"),
             html.Div(f"{b.manifest.get('n_features'):,} integrated features"),
-            _details(f"{b.manifest.get('n_samples')} {'samples' if not b.manifest.get('descriptive_only') else 'conditions'}",
+            html.Div(["design ", html.Code(b.design.get("formula", "–"), className="small")]) if b.design else None,
+            _details(f"{b.manifest.get('n_samples')} {'conditions' if b.manifest.get('replicate_pairing') == 'unpaired' else 'samples'}",
                      [html.Div(sid) for sid in b.manifest.get("sample_ids", b.samples.index.tolist())]),
             _details(f"{b.manifest.get('n_groups'):,} groups",
                      [html.Div([html.A(g, href=ui.href("/groups", group=g)),

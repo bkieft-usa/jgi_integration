@@ -50,18 +50,13 @@ def stage_filter(analysis):
 
 
 def stage_normalize(analysis):
-    """Sample-normalize (raw input only), impute mx/px zeros, and log-transform."""
+    """Sample-normalize (raw input only); tx -> log2-CPM, mx/px -> log2, non-detects set to 2/3 of the table minimum."""
     analysis.normalize_all_datasets()
 
 
-def stage_devariance(analysis):
-    """Remove features not impacted by experimentation (low variance)."""
-    analysis.devariance_all_datasets()
-
-
-def stage_replicability(analysis):
-    """Remove features with outlier replicates."""
-    analysis.replicability_test_all_datasets()
+def stage_outlier_filter(analysis):
+    """Remove features with one replicate departing from its replicate group; the rest are integrated and tested."""
+    analysis.outlier_filter_all_datasets()
 
 
 def stage_scale(analysis):
@@ -99,9 +94,9 @@ def stage_group_features(analysis):
     _release_worker_pool()
 
 
-def stage_enrich(analysis):
-    """Compare data-driven groups against every annotation type."""
-    analysis.enrich_all()
+def stage_latent_factors(analysis):
+    """Shared latent factors across data types (MOFA+; label-free)."""
+    return analysis.latent_factors()
 
 
 def stage_build_explorer(analysis, explorer_config: Optional[dict] = None):
@@ -113,14 +108,13 @@ STAGES: List[Tuple[str, Callable]] = [
     ("link", stage_link),
     ("filter", stage_filter),
     ("normalize", stage_normalize),
-    ("devariance", stage_devariance),
-    ("replicability", stage_replicability),
+    ("outlier_filter", stage_outlier_filter),
     ("scale", stage_scale),
     ("integrate", stage_integrate),
     ("select_features", stage_select_features),
     ("annotate", stage_annotate),
     ("group_features", stage_group_features),
-    ("enrich", stage_enrich),
+    ("latent_factors", stage_latent_factors),
     ("build_explorer", stage_build_explorer),
 ]
 STAGE_NAMES = [name for name, _ in STAGES]

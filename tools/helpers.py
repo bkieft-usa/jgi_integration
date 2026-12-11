@@ -2,101 +2,57 @@ from __future__ import annotations
 
 # --- Standard library imports ---
 import glob
-import gzip
 import io
-import itertools
-from itertools import combinations
 import os
 import re
 import random
 import time
-import textwrap
 import shutil
 import sys
-from datetime import datetime
 from pathlib import Path
-import yaml
+from urllib.parse import unquote
 from tqdm.auto import tqdm
-import warnings
 import logging
 import json
-import tempfile
 import requests
 from functools import reduce, lru_cache
-from rapidfuzz import fuzz, process
+from dataclasses import dataclass
 
 # --- Display and plotting ---
-from IPython.display import display, Image
+from IPython.display import display
 
 # --- Typing ---
 from typing import List, Tuple, Union, Optional, Dict, Any, Callable
-from collections import defaultdict
 
 # --- Scientific computing & data analysis ---
 import numpy as np
 import pandas as pd
-import scipy.stats as stats
-from scipy.stats import norm
 from scipy.stats import rankdata
-from scipy import linalg
-from scipy.stats import t
 import scipy.sparse as sp
-from scipy.cluster.hierarchy import linkage, fcluster
-from scipy.spatial.distance import squareform
-from scipy.stats import fisher_exact
-from scipy.stats import gmean
-import dcor
-from scipy.optimize import minimize_scalar
-from sklearn.preprocessing import quantile_transform
+from sklearn.decomposition import PCA
+from sklearn.preprocessing import StandardScaler
+from sklearn.covariance import GraphicalLasso
 
 # --- Plotting ---
 import matplotlib.pyplot as plt
 import seaborn as sns
-from matplotlib.colors import Normalize, TwoSlopeNorm, to_hex
-from plotly.subplots import make_subplots
-from matplotlib.lines import Line2D
-import matplotlib.patheffects as pe
+from matplotlib.colors import to_hex
 from matplotlib import cm
-
-# --- Machine learning & statistics ---
-from sklearn.decomposition import PCA
-from sklearn.preprocessing import StandardScaler
-from sklearn.metrics import adjusted_rand_score
-from sklearn.covariance import GraphicalLasso
-from statsmodels.stats.multitest import multipletests
-from itertools import product
-from scipy.stats import hypergeom
-
-# --- Bioinformatics ---
-import gff3_parser
-from Bio import SeqIO
-
-# --- PDF and Excel handling ---
-from openpyxl import load_workbook
-from openpyxl.worksheet.formula import ArrayFormula
-from openpyxl.styles import Alignment, Font, PatternFill, Border, Side
+import plotly.graph_objects as go
 
 # --- Network analysis ---
 import networkx as nx
-from networkx.algorithms.community.quality import modularity as nx_modularity
 import community as community_louvain
 import igraph as ig
 import leidenalg
-from ipycytoscape import CytoscapeWidget
-
-# --- Cheminformatics ---
-from rdkit import Chem
 
 # --- Parallelization ---
 from joblib import Parallel, delayed
 
-# --- Plotly for interactive plots ---
-import plotly.graph_objects as go
-import plotly.io as pio
-#pio.kaleido.scope.mathjax = None
-
 # --- Pure preprocessing functions ---
 import tools.preprocessing as prep
+from tools.explorer_bundle.network import strongest_edges
+from tools.explorer_bundle.structure import deep_recursion
 
 # ====================================
 # Helper functions for various tasks
@@ -155,72 +111,6 @@ def write_integration_file(
         log.info(f"\tData saved to {fname}")
     else:
         log.info("Not saving data to disk.")
-
-def list_project_configs() -> None:
-    """
-    List all saved configuration files for a project and print to standard output.
-    """
-    config_pattern = "/home/jovyan/work/output_data/*/*/configs/*.yml"
-    config_files = glob.glob(config_pattern, recursive=True)
-    default_config = "/home/jovyan/work/input_data/config/project_config.yml"
-    config_files.append(default_config)
-
-    config_info = []
-    for config_file in config_files:
-        try:
-            with open(config_file, 'r') as f:
-                config = yaml.safe_load(f)
-
-            if config_file == default_config:
-                metadata = {
-                    'created_at': 'Default',
-                    'data_processing_tag': config.get('datasets', {}).get('data_processing_tag', 'Unknown'),
-                    'data_analysis_tag': config.get('analysis', {}).get('data_analysis_tag', 'Unknown')
-                }
-            else:
-                metadata = config.get('_metadata', {})
-            config_info.append({
-                'path': config_file,
-                'filename': os.path.basename(config_file),
-                'created_at': metadata.get('created_at', 'Unknown'),
-                'data_processing_tag': metadata.get('data_processing_tag', 'Unknown'),
-                'data_analysis_tag': metadata.get('data_analysis_tag', 'Unknown')
-            })
-        except Exception as e:
-            log.warning(f"Could not read config {config_file}: {e}")
-
-    config_info_sorted = sorted(config_info, key=lambda x: x['created_at'], reverse=True)
-    print(f"{'Created At':40} {'Data Tag':20} {'Analysis Tag':20} {'Path'}")
-    print("-" * 120)
-    for cfg in config_info_sorted:
-        print(f"{str(cfg['created_at']):40} {str(cfg['data_processing_tag']):20} {str(cfg['data_analysis_tag']):20} {cfg['path']}")
-
-def load_project_config(config_path: str = None) -> dict:
-    """
-    Load a project configuration by path or by searching for tags.
-    
-    Args:
-        config_path (str): Direct path to config file
-        project_name (str): Project name to search within
-        data_processing_tag (str): Data processing tag to find
-        data_analysis_tag (str): Analysis tag to find
-        
-    Returns:
-        dict: Configuration dictionary
-    """
-    if config_path is not None:
-        if not os.path.isfile(config_path):
-            raise FileNotFoundError(f"Config file not found: {config_path}")
-        with open(config_path, 'r') as f:
-            config = yaml.safe_load(f)
-        log.info(f"Loaded configuration from {config_path}")
-    else:
-        default_path = "/home/jovyan/work/input_data/config/project_config.yml"
-        with open(default_path, 'r') as f:
-            config = yaml.safe_load(f)
-        log.info(f"Loaded default configuration file from {default_path}")
-    
-    return config
 
 # ====================================
 # Analysis step functions
@@ -300,11 +190,14 @@ def perform_feature_selection(
     Supported methods (set ``analysis.feature_selection.method`` in ``analysis.yml``):
 
     * ``"variance"``     — keep the most variable features. When ``datasets`` is given, each
-      dataset's mean-adjusted log-scale variance (from ``replicate_filtered_data``) is ranked
-      separately within a shared ``max_features`` budget; the z-scored integrated matrix itself
-      has uniform variance and cannot be ranked. Selected blocks are then weighted so every
+      dataset's mean-adjusted log-scale variance (from ``outlier_filtered_data``) is ranked
+      separately within a shared ``params.max_features`` budget; the z-scored integrated matrix
+      itself has uniform variance and cannot be ranked. Selected blocks are then weighted so every
       dataset carries equal total variance (disable with ``params.block_scale: false``).
-    * ``"feature_list"`` — keep only features present in a user-supplied text file.
+    * ``"feature_list"`` — keep only features present in a user-supplied text file (at most
+      ``params.max_features``).
+
+    ``params.max_features`` (default 5000) is the single feature budget for both methods.
 
     Parameters
     ----------
@@ -324,14 +217,16 @@ def perform_feature_selection(
     pd.DataFrame
         Subset of ``data`` after feature selection.
     """
-    method = config.get("method") or config.get("selected_method")
+    method = config.get("method")
     if method is None:
         log.info("No feature_selection method specified — returning all features.")
         return data
     method = method.lower().strip()
 
-    params_block = config.get("params", config.get(method, {}))
-    max_features = params_block.get("max_features", 5000)
+    params_block = config.get("params") or {}
+    max_features = int(params_block.get("max_features", 5000))
+    if max_features < 1:
+        raise ValueError(f"feature_selection.params.max_features must be a positive integer, got {max_features}.")
 
     valid_methods = {"variance", "feature_list"}
     if method not in valid_methods:
@@ -346,7 +241,7 @@ def perform_feature_selection(
         if datasets:
             blocks = {}
             for ds in datasets:
-                df = ds.replicate_filtered_data.copy()
+                df = ds.outlier_filtered_data.copy()
                 if not df.index.astype(str).str.startswith(f"{ds.dataset_name}_").all():
                     df.index = [f"{ds.dataset_name}_{i}" for i in df.index]
                 blocks[ds.dataset_name] = df.loc[df.index.isin(data.index)]
@@ -405,170 +300,6 @@ def _block_pair(
         for k in range(ii.size)
     ]
 
-def plot_feature_pair_correlation(
-    data: pd.DataFrame,
-    metadata: pd.DataFrame,
-    feature_1: str,
-    feature_2: str,
-    color_by: str = None,
-    output_dir: str = None,
-    show_plot: bool = True,
-    figsize: tuple = (8, 6),
-    alpha: float = 0.7,
-    s: int = 50
-) -> dict:
-    """
-    Create a scatter plot showing the correlation between two features,
-    optionally colored by a metadata category.
-    
-    Args:
-        data (pd.DataFrame): Feature matrix (features x samples)
-        metadata (pd.DataFrame): Metadata DataFrame (samples x variables)
-        feature_1 (str): Name of first feature (x-axis)
-        feature_2 (str): Name of second feature (y-axis)
-        color_by (str, optional): Metadata column to use for point colors
-        output_dir (str, optional): Directory to save plot
-        show_plot (bool): Whether to display plot inline
-        figsize (tuple): Figure size in inches
-        alpha (float): Point transparency (0-1)
-        s (int): Point size
-
-    """
-    
-    # Validate features exist in data
-    if feature_1 not in data.index:
-        raise ValueError(f"Feature '{feature_1}' not found in data")
-    if feature_2 not in data.index:
-        raise ValueError(f"Feature '{feature_2}' not found in data")
-    
-    # Extract feature vectors
-    x = data.loc[feature_1].values
-    y = data.loc[feature_2].values
-    
-    # Create DataFrame for plotting
-    plot_df = pd.DataFrame({
-        'x': x,
-        'y': y,
-        'sample': data.columns
-    })
-    
-    # Merge with metadata if color_by specified
-    if color_by is not None:
-        if color_by not in metadata.columns:
-            raise ValueError(f"Metadata column '{color_by}' not found")
-        
-        # Merge on sample names
-        plot_df = plot_df.merge(
-            metadata[[color_by]], 
-            left_on='sample', 
-            right_index=True, 
-            how='left'
-        )
-    
-    # Remove NaN values for correlation calculation
-    mask = ~(np.isnan(plot_df['x']) | np.isnan(plot_df['y']))
-    plot_df_clean = plot_df[mask].copy()
-    
-    if len(plot_df_clean) < 3:
-        log.warning(f"Only {len(plot_df_clean)} valid samples for correlation")
-        return {
-            'feature_1': feature_1,
-            'feature_2': feature_2,
-            'r': np.nan,
-            'p_value': np.nan,
-            'n_samples': len(plot_df_clean)
-        }
-    
-    # Calculate correlation statistics
-    from scipy.stats import pearsonr
-    r, p_value = pearsonr(plot_df_clean['x'], plot_df_clean['y'])
-    
-    # Create figure
-    fig, ax = plt.subplots(figsize=figsize)
-    
-    # Create scatter plot
-    if color_by is not None and color_by in plot_df_clean.columns:
-        # Get unique groups and sort them
-        unique_groups = plot_df_clean[color_by].unique()
-        
-        # Sort groups - try numeric first, then alphabetic
-        try:
-            # Try to convert to numeric and sort
-            unique_groups_sorted = sorted(unique_groups, key=lambda x: float(x))
-        except (ValueError, TypeError):
-            # If conversion fails, sort alphabetically
-            unique_groups_sorted = sorted(unique_groups, key=str)
-        
-        # Plot with color grouping using viridis palette
-        colors = plt.cm.viridis(np.linspace(0, 1, len(unique_groups_sorted)))
-        
-        for idx, group in enumerate(unique_groups_sorted):
-            group_data = plot_df_clean[plot_df_clean[color_by] == group]
-            ax.scatter(
-                group_data['x'], 
-                group_data['y'],
-                label=group,
-                alpha=alpha,
-                s=s,
-                color=colors[idx],
-                edgecolors='black',
-                linewidth=0.5
-            )
-        ax.legend(title=color_by, loc='best', framealpha=0.9)
-    else:
-        # Plot without color grouping (use viridis purple)
-        ax.scatter(
-            plot_df_clean['x'],
-            plot_df_clean['y'],
-            alpha=alpha,
-            s=s,
-            c='#440154',  # Viridis dark purple
-            edgecolors='black',
-            linewidth=0.5
-        )
-    
-    # Add regression line
-    x_line = np.linspace(plot_df_clean['x'].min(), plot_df_clean['x'].max(), 100)
-    slope, intercept = np.polyfit(plot_df_clean['x'], plot_df_clean['y'], 1)
-    y_line = slope * x_line + intercept
-    ax.plot(x_line, y_line, 'r--', linewidth=2, alpha=0.7, label='Linear fit')
-    
-    # Formatting
-    ax.set_xlabel(feature_1, fontsize=12)
-    ax.set_ylabel(feature_2, fontsize=12)
-    ax.set_title(
-        f'Correlation: {feature_1} vs {feature_2}\n' +
-        f'r = {r:.3f}, p = {p_value:.2e}, n = {len(plot_df_clean)}',
-        fontsize=12,
-        pad=15
-    )
-    ax.grid(True, alpha=0.3)
-    
-    plt.tight_layout()
-    
-    # Save plot if output directory specified
-    output_filename = f"correlation_{feature_1}_vs_{feature_2}"
-    if output_dir:
-        os.makedirs(output_dir, exist_ok=True)
-        output_path = os.path.join(output_dir, f"{output_filename}.pdf")
-        fig.savefig(output_path, dpi=300, bbox_inches='tight')
-        log.info(f"Saved plot to {output_path}")
-    
-    # Display plot
-    if show_plot:
-        plt.show()
-    else:
-        plt.close(fig)
-    
-    # Log statistics
-    log.info(f"Correlation statistics:")
-    log.info(f"  Features: {feature_1} vs {feature_2}")
-    log.info(f"  Pearson r: {r:.4f}")
-    log.info(f"  P-value: {p_value:.2e}")
-    log.info(f"  N samples: {len(plot_df_clean)}")
-    
-    return
-
 def calculate_correlated_features(
     data: pd.DataFrame,
     output_filename: str,
@@ -579,8 +310,7 @@ def calculate_correlated_features(
     keep_negative: bool = False,
     block_size: int = 500,
     n_jobs: int = 1,
-    corr_mode: str = "bipartite",
-    calculate_r2: bool = False,
+    corr_mode: str = "full",
 ) -> pd.DataFrame:
     """
     Compute feature correlation on an already normalised feature-by-sample matrix.
@@ -608,14 +338,11 @@ def calculate_correlated_features(
         Number of features processed per block.
     n_jobs : int, default 1
         Parallelism over transcript blocks.  ``-1`` uses all cores.
-    corr_mode : str, default "bipartite"
+    corr_mode : str, default "full"
         Correlation mode:
+        - "full": Compute all pairwise correlations (within and between datatypes)
         - "bipartite": Only compute correlations between different datatypes
-        - "full": Compute all pairwise correlations
         - Any other string: Should match a feature prefix
-    calculate_r2 : bool, default False
-        If True, also compute R-squared values by fitting a linear regression
-        line to each feature pair. Adds an 'r_squared' column to output.
 
     Returns
     ---
@@ -810,49 +537,6 @@ def calculate_correlated_features(
             "correlation": sims,
         }
     )
-    
-    # Calculate R-squared if requested
-    if calculate_r2:
-        log.info("Computing R-squared values for feature pairs...")
-        r2_values = []
-        
-        for idx, row in df.iterrows():
-            feat1 = row['feature_1']
-            feat2 = row['feature_2']
-            
-            # Get feature vectors
-            x = data.loc[feat1].values
-            y = data.loc[feat2].values
-            
-            # Remove NaN values
-            mask = ~(np.isnan(x) | np.isnan(y))
-            x_clean = x[mask]
-            y_clean = y[mask]
-            
-            if len(x_clean) < 3:
-                # Not enough points for meaningful regression
-                r2_values.append(np.nan)
-                continue
-            
-            # Fit linear regression: y = mx + b
-            # Using least squares: y = X @ beta, where X = [ones, x]
-            X_design = np.vstack([np.ones(len(x_clean)), x_clean]).T
-            beta, residuals, rank, s = np.linalg.lstsq(X_design, y_clean, rcond=None)
-            
-            # Calculate R-squared
-            y_pred = X_design @ beta
-            ss_res = np.sum((y_clean - y_pred) ** 2)  # Residual sum of squares
-            ss_tot = np.sum((y_clean - np.mean(y_clean)) ** 2)  # Total sum of squares
-            
-            if ss_tot > 0:
-                r2 = 1 - (ss_res / ss_tot)
-            else:
-                r2 = 0.0  # Constant y values
-            
-            r2_values.append(r2)
-        
-        df['r_squared'] = r2_values
-        log.info(f"R-squared computation complete. Mean R²: {np.nanmean(r2_values):.4f}")
     
     df["abs_corr"] = np.abs(df["correlation"])
     df = df.sort_values("abs_corr", ascending=False).drop(columns="abs_corr")
@@ -1322,49 +1006,26 @@ def _assign_node_attributes(
     nx.set_node_attributes(G, shape_dict, "datatype_shape")
     nx.set_node_attributes(G, 10, "node_size")
 
-    # Add all annotation columns as separate node attributes
+    # Add all annotation columns as separate node attributes: each feature's distinct values (in
+    # order of appearance, "Unassigned" and missing values left out) joined by ";;", or "Unassigned"
     if annotation_df is not None and not annotation_df.empty:
-        log.info(f"Processing {len(annotation_df)} annotation rows for {len(G.nodes())} nodes...")
-        
-        # Group annotations by feature_id to handle multiple annotations per feature
-        annotation_groups = annotation_df.groupby('feature_id')
-        
-        # Initialize annotation dictionaries for each column
-        annotation_columns = [col for col in annotation_df.columns if col != 'feature_id']
-        node_annotations = {col: {} for col in annotation_columns}
-        
-        # Process each feature and its annotations
-        for feature_id, feature_annotations in annotation_groups:
-            if feature_id in G.nodes():
-                for col in annotation_columns:
-                    # Get all non-null, non-"Unassigned" values for this column
-                    values = feature_annotations[col].dropna()
-                    values = values[values != 'Unassigned'].unique().tolist()
-                    
-                    if values:
-                        # Convert list to double semicolon-separated string
-                        node_annotations[col][feature_id] = ";;".join(str(v) for v in values)
-                    else:
-                        # No valid annotations for this column
-                        node_annotations[col][feature_id] = "Unassigned"
-        
-        # Add nodes without any annotations
-        for node in G.nodes():
-            for col in annotation_columns:
-                if node not in node_annotations[col]:
-                    node_annotations[col][node] = "Unassigned"
-        
-        # Set node attributes for each annotation column
-        for col, node_attr_dict in node_annotations.items():
-            nx.set_node_attributes(G, node_attr_dict, col)
-        
-        log.info(f"Added {len(annotation_columns)} annotation attributes to {len(G.nodes())} nodes")
-        
-        # Summary of annotations per node
-        nodes_with_annotations = sum(1 for node in G.nodes() 
-                                   if any(G.nodes[node].get(col, "Unassigned") != "Unassigned" 
-                                         for col in annotation_columns))
-        log.info(f"Nodes with at least one annotation: {nodes_with_annotations}")
+        ann = annotation_df if "feature_id" in annotation_df.columns else annotation_df.reset_index()
+        nodes = list(G.nodes())
+        ann = ann[ann["feature_id"].isin(set(nodes))]
+        annotation_columns = [col for col in annotation_df.columns if col != "feature_id"]
+        log.info(f"Processing {len(ann)} annotation rows for {len(nodes)} nodes...")
+        long = ann.melt(id_vars="feature_id", value_vars=annotation_columns, var_name="column", value_name="value")
+        long = long[long["value"].notna() & (long["value"] != "Unassigned")]
+        long = long.assign(value=long["value"].astype(str)).drop_duplicates(["column", "feature_id", "value"])
+        joined = long.groupby(["column", "feature_id"], sort=False)["value"].agg(";;".join)
+        for col in annotation_columns:
+            values = dict.fromkeys(nodes, "Unassigned")
+            if col in joined.index.get_level_values(0):
+                values.update(joined.loc[col].to_dict())
+            nx.set_node_attributes(G, values, col)
+        log.info(f"Added {len(annotation_columns)} annotation attributes to {len(nodes)} nodes")
+        log.info(f"Nodes with at least one annotation: {long['feature_id'].nunique()}")
+
 
 def _recursively_split_large_modules(
     modules: List[Tuple[str, nx.Graph]],
@@ -1456,7 +1117,14 @@ def _detect_submodules(
         * "label_propagation" - asynchronous label propagation
         * "girvan_newman" - Girvan-Newman method
 
-    ``kwargs`` are forwarded to the specific implementation.
+    ``kwargs`` are forwarded to the specific implementation. ``seed`` (default 0)
+    seeds the randomised methods (louvain, leiden, label_propagation) so that
+    repeated runs give identical modules.
+
+    Louvain and Leiden both use the absolute edge weight ``|r|``: modularity
+    (and Leiden's RBConfiguration quality) is not defined for negative weights.
+    With ``keep_negative: true`` anti-correlated features therefore count as
+    connected, exactly like positively correlated ones.
 
     Parameters
     ----------
@@ -1480,7 +1148,9 @@ def _detect_submodules(
         for u, v, data in G_abs.edges(data=True):
             if 'weight' in data:
                 data['weight'] = abs(data['weight'])
-        partition = community_louvain.best_partition(G_abs, weight="weight", resolution=resolution)
+        partition = community_louvain.best_partition(
+            G_abs, weight="weight", resolution=resolution, random_state=kwargs.get("seed", 0)
+        )
         modules: Dict[int, List[str]] = {}
         for node, comm in partition.items():
             modules.setdefault(comm, []).append(node)
@@ -1492,9 +1162,11 @@ def _detect_submodules(
         ig_g = ig.Graph.from_networkx(G)
         node_names = list(G.nodes())
         ig_g.vs["name"] = node_names
+        weights = [abs(w) for w in ig_g.es["weight"]] if "weight" in ig_g.es.attributes() else None
         partition_type = kwargs.get("partition_type", leidenalg.RBConfigurationVertexPartition)
         partition = leidenalg.find_partition(
-            ig_g, partition_type, weights="weight", resolution_parameter=resolution
+            ig_g, partition_type, weights=weights, resolution_parameter=resolution,
+            seed=kwargs.get("seed", 0),
         )
         result = []
         for i, community in enumerate(partition):
@@ -1520,7 +1192,7 @@ def _detect_submodules(
 
     elif method == "label_propagation":
         weight = kwargs.get("weight", "weight")
-        seed = kwargs.get("seed", None)
+        seed = kwargs.get("seed", 0)
         communities = nx.community.asyn_lpa_communities(G, weight=weight, seed=seed)
         result = [(f"submodule_{i+1}", G.subgraph(nodes).copy())
                   for i, nodes in enumerate(communities)]
@@ -1564,7 +1236,8 @@ def plot_correlation_network(
     annotation_df: Optional[pd.DataFrame] = None,
     submodule_mode: str = "louvain",
     module_resolution: float = 1.0,
-    max_module_size: int = 400,
+    max_module_size: Optional[int] = 400,
+    seed: int = 0,
     network_layout: str = None,
     show_network_plot: bool = False,
 ) -> None:
@@ -1573,11 +1246,17 @@ def plot_correlation_network(
     detect submodules (connected components, Louvain, Leiden)
     and write everything to disk.
 
-    Parameters are identical to your original function; the only
-    behavioural change is the expanded ``submodule_mode`` options.
-
     datasets : List, optional
         List of dataset objects with annotation_table attributes
+    submodule_mode : str, default "louvain"
+        Community-detection method passed to ``_detect_submodules``.
+    module_resolution : float, default 1.0
+        Louvain/Leiden resolution; > 1 gives more, smaller modules.
+    max_module_size : int or None, default 400
+        Modules larger than this are re-clustered until they fit (or cannot be
+        split further). ``None`` disables the split.
+    seed : int, default 0
+        Random seed for Louvain/Leiden, so repeated runs give identical modules.
     show_network_plot : bool, default False
         If True, render the interactive Plotly network widget inline in the
         notebook.  Set to False (default) to skip rendering and save time
@@ -1625,7 +1304,8 @@ def plot_correlation_network(
             G,
             method=submodule_mode,
             resolution=module_resolution,
-            max_module_size=max_module_size
+            max_module_size=max_module_size,
+            seed=seed,
         )
         
         # Always annotate nodes with submodule information, even if only one submodule
@@ -1659,7 +1339,7 @@ def plot_correlation_network(
         color_attr = "submodule_color" if submodule_mode != "none" else "datatype_color"
         log.info("Pre-computing network layout...")
         widget = _nx_to_plotly_widget(
-            G,
+            _display_graph(G),
             node_color_attr=color_attr,
             node_size_attr="node_size",
             layout=network_layout,
@@ -1712,12 +1392,13 @@ def group_features_hierarchical(
     data : pd.DataFrame
         LFC matrix with features as rows and comparisons as columns.
     distance_metric : str
-        scipy pdist metric, default "correlation" (= 1 - Pearson).
+        scipy pdist metric, default "correlation" (= 1 - Pearson r, range 0-2).
     linkage_method : str
-        scipy linkage method, default "average".
+        scipy linkage method, default "average". ``ward``, ``centroid`` and
+        ``median`` are only valid with ``distance_metric="euclidean"``.
     height_cutoff : float
-        fcluster distance threshold; features within this distance cluster
-        together. Default 0.3.
+        fcluster distance threshold, in the units of ``distance_metric``
+        (correlation distance: 0 = r of 1, 1 = r of 0, 2 = r of -1). Default 0.3.
     output_dir : str
         Directory to write output files.
     output_filenames : Dict[str, str]
@@ -1740,6 +1421,13 @@ def group_features_hierarchical(
     """
     from scipy.spatial.distance import pdist
     from scipy.cluster.hierarchy import linkage, fcluster
+
+    if linkage_method in ("ward", "centroid", "median") and distance_metric != "euclidean":
+        raise ValueError(
+            f"linkage_method='{linkage_method}' assumes Euclidean distances but "
+            f"distance_metric='{distance_metric}'. Use distance_metric: euclidean, or a "
+            "linkage_method that works with any distance (average, complete, single, weighted)."
+        )
 
     log.info("Grouping features by hierarchical clustering...")
 
@@ -1950,12 +1638,101 @@ def group_features_hdbscan(
     return node_table, empty_edge_table
 
 
+def _minmax_scale_rows(X: np.ndarray) -> np.ndarray:
+    """Scale each row (feature) of ``X`` to [0, 1]; constant rows become all zeros."""
+    X = np.asarray(X, dtype=np.float64)
+    lo = X.min(axis=1, keepdims=True)
+    span = X.max(axis=1, keepdims=True) - lo
+    return np.divide(X - lo, span, out=np.zeros_like(X), where=span > 0)
+
+
+def _nmf_assign_components(W: np.ndarray, H: np.ndarray) -> np.ndarray:
+    """Assign each feature (row of ``W``) to its dominant NMF component.
+
+    ``W @ H`` is unchanged by ``W[:, c] * s``, ``H[c, :] / s``, so raw W loadings
+    are not comparable across components. Each component is first rescaled so
+    that ``||H[c, :]|| = 1`` (moving the scale into ``W``); the assignment is the
+    argmax of the rescaled loadings.
+    """
+    h_norm = np.linalg.norm(H, axis=1)
+    h_norm[h_norm == 0] = 1.0
+    return np.argmax(W * h_norm[np.newaxis, :], axis=1)
+
+
+def _nmf_fit(
+    X: np.ndarray,
+    k_min: int,
+    k_max: int,
+    n_runs: int,
+    max_iter: int,
+    seed: int,
+) -> Tuple[int, np.ndarray]:
+    """Choose k by the reconstruction-error elbow and return the final assignment.
+
+    ``X`` must be non-negative (features x columns). Returns
+    ``(best_k, assignments)`` where ``assignments[i]`` is the component of row i.
+    """
+    from sklearn.decomposition import NMF as _NMF
+
+    n_features, n_columns = X.shape
+    if k_min < 2:
+        raise ValueError(f"NMF k_min must be at least 2; got k_min={k_min}.")
+    if k_min >= n_columns:
+        raise ValueError(
+            f"NMF k_min={k_min} must be smaller than the number of columns ({n_columns}) "
+            "in the grouping matrix. Lower k_min."
+        )
+    k_max_eff = min(k_max, n_features - 1, n_columns - 1)
+    if k_max_eff < k_min:
+        raise ValueError(
+            f"NMF effective k_max = min(k_max={k_max}, n_columns - 1 = {n_columns - 1}, "
+            f"n_features - 1 = {n_features - 1}) = {k_max_eff} is below k_min={k_min}."
+        )
+
+    def _restarts(k: int, n: int) -> Tuple[List[float], np.ndarray, np.ndarray]:
+        """Fit ``n`` random restarts (seeds seed..seed+n-1); return all errors and the best W, H."""
+        errs, best = [], (np.inf, None, None)
+        for run in range(n):
+            model = _NMF(n_components=k, init="random", max_iter=max_iter, random_state=seed + run)
+            W = model.fit_transform(X)
+            H = model.components_
+            err = float(np.linalg.norm(X - W @ H, "fro"))
+            errs.append(err)
+            if err < best[0]:
+                best = (err, W, H)
+        return errs, best[1], best[2]
+
+    k_range = list(range(k_min, k_max_eff + 1))
+    errors: List[float] = []
+    log.info(f"  Evaluating k = {k_min}…{k_max_eff} ({n_runs} runs each)...")
+    for k in k_range:
+        run_errors, _, _ = _restarts(k, n_runs)
+        errors.append(float(np.median(run_errors)))
+        log.info(f"    k={k}: median reconstruction error = {errors[-1]:.4f}")
+
+    # Elbow: the point farthest from the straight line joining the first and last
+    # points of the error curve, with both axes scaled to [0, 1] so the choice
+    # does not depend on the units of k or of the error.
+    if len(k_range) < 3 or errors[0] == errors[-1]:
+        best_k = k_min
+    else:
+        kx = (np.array(k_range, dtype=float) - k_range[0]) / (k_range[-1] - k_range[0])
+        ey = (np.array(errors) - errors[-1]) / (errors[0] - errors[-1])
+        # Line from (0, 1) to (1, 0): distance is proportional to |x + y - 1|
+        best_k = k_range[int(np.argmax(np.abs(kx + ey - 1.0)))]
+
+    log.info(f"  Elbow detected at k={best_k}. Fitting final NMF model...")
+    _, best_W, best_H = _restarts(best_k, max(n_runs, 5))
+    return best_k, _nmf_assign_components(best_W, best_H)
+
+
 def group_features_nmf(
     data: pd.DataFrame,
     k_min: int = 2,
-    k_max: int = 50,
+    k_max: int = 30,
     n_runs: int = 3,
     max_iter: int = 500,
+    seed: int = 0,
     output_dir: str = None,
     output_filenames: Dict[str, str] = None,
     datasets: List = None,
@@ -1967,31 +1744,40 @@ def group_features_nmf(
     Group features using Non-negative Matrix Factorization (NMF) with automatic
     component selection via reconstruction-error elbow detection.
 
-    The input matrix is shifted to be non-negative (``X − min(X)``) before
-    factorization so that LFC or Z-score values are handled correctly.
+    Each feature (row) is min-max scaled to [0, 1] before factorization, so
+    every feature contributes its *pattern* across columns on the same scale
+    and z-scores/LFCs become non-negative without adding a shared offset.
+    Constant features carry no pattern and are dropped.
 
     For each candidate k in ``[k_min, k_max]``, NMF is run ``n_runs`` times
-    and the median reconstruction error (Frobenius norm of ``X − WH``) is
-    recorded.  The optimal k is chosen at the elbow of the error curve using
-    the maximum-distance method (largest perpendicular distance from the line
-    connecting the first and last points).
+    from random initialisations (``random_state = seed + run``) and the median
+    reconstruction error (Frobenius norm of ``X − WH``) is recorded.  The
+    optimal k is chosen at the elbow of the error curve: the point farthest
+    from the line joining the first and last points, with both axes scaled to
+    [0, 1].  The final model is the lowest-error of ``max(n_runs, 5)``
+    restarts at that k.
 
-    Each feature is assigned to the component for which its W loading is
-    highest.
+    Each component is rescaled so that its H row has unit norm (removing the
+    W/H scale ambiguity), and each feature is assigned to the component with
+    the highest rescaled W loading.
 
     Parameters
     ----------
     data : pd.DataFrame
         Feature matrix (features x columns).  Can contain negative values
-        (LFC or Z-score); a non-negative shift is applied internally.
+        (LFC or Z-score); each row is min-max scaled internally.
     k_min : int
-        Minimum number of NMF components to evaluate (default 2).
+        Minimum number of NMF components to evaluate (default 2). Must be at
+        least 2 and smaller than the number of columns.
     k_max : int
-        Maximum number of NMF components to evaluate (default 50).
+        Maximum number of NMF components to evaluate (default 30). Capped at
+        ``n_columns − 1`` (and ``n_features − 1``).
     n_runs : int
-        Number of random restarts per k for stability (default 3).
+        Number of random restarts per k (default 3).
     max_iter : int
         Maximum NMF iterations per run (default 500).
+    seed : int
+        Base random seed for the restarts (default 0).
     output_dir : str
         Directory to write output files.
     output_filenames : Dict[str, str]
@@ -2011,79 +1797,19 @@ def group_features_nmf(
         ``(node_table, edge_table)`` where ``node_table`` is indexed by
         feature ID with a ``'group'`` column, and ``edge_table`` is empty.
     """
-    from sklearn.decomposition import NMF as _NMF
-
     log.info("Grouping features by NMF with automatic k selection (elbow method)...")
 
-    # Drop non-numeric / all-NaN rows
+    # Drop non-numeric columns and constant rows (no pattern to factorize)
     numeric_data = data.select_dtypes(include=[np.number]).fillna(0)
-    numeric_data = numeric_data.loc[~(numeric_data == 0).all(axis=1)]
+    constant = numeric_data.max(axis=1) == numeric_data.min(axis=1)
+    if constant.any():
+        log.info(f"  Dropping {int(constant.sum())} constant features (no pattern to factorize).")
+    numeric_data = numeric_data.loc[~constant]
 
-    # Shift to non-negative
-    X_min = numeric_data.values.min()
-    X = (numeric_data.values - X_min).astype(np.float64)
-
-    k_max_eff = min(k_max, X.shape[0] - 1, X.shape[1] - 1)
-    if k_max_eff < k_min:
-        raise ValueError(
-            f"k_max_eff={k_max_eff} < k_min={k_min}. "
-            "Reduce k_min or provide a larger feature matrix."
-        )
-
-    k_range = list(range(k_min, k_max_eff + 1))
-    errors: List[float] = []
-
-    log.info(f"  Evaluating k = {k_min}…{k_max_eff} ({n_runs} runs each)...")
-    for k in k_range:
-        run_errors = []
-        for _ in range(n_runs):
-            model = _NMF(
-                n_components=k,
-                init="nndsvda",
-                max_iter=max_iter,
-                random_state=None,
-            )
-            W = model.fit_transform(X)
-            H = model.components_
-            err = np.linalg.norm(X - W @ H, "fro")
-            run_errors.append(err)
-        errors.append(float(np.median(run_errors)))
-        log.info(f"    k={k}: median reconstruction error = {errors[-1]:.4f}")
-
-    # Elbow detection: maximum perpendicular distance from the line
-    # connecting (k_min, errors[0]) → (k_max_eff, errors[-1])
-    pts = np.array(list(zip(k_range, errors)), dtype=float)
-    p1, p2 = pts[0], pts[-1]
-    line_vec = p2 - p1
-    line_len = np.linalg.norm(line_vec)
-    if line_len == 0:
-        best_k = k_min
-    else:
-        unit = line_vec / line_len
-        dists = np.abs(np.cross(unit, pts - p1))
-        best_k = k_range[int(np.argmax(dists))]
-
-    log.info(f"  Elbow detected at k={best_k}. Fitting final NMF model...")
-
-    # Final fit with best_k (multiple restarts, keep lowest error)
-    best_err = np.inf
-    best_W: Optional[np.ndarray] = None
-    for _ in range(max(n_runs, 5)):
-        model = _NMF(
-            n_components=best_k,
-            init="nndsvda",
-            max_iter=max_iter,
-            random_state=None,
-        )
-        W = model.fit_transform(X)
-        H = model.components_
-        err = np.linalg.norm(X - W @ H, "fro")
-        if err < best_err:
-            best_err = err
-            best_W = W
-
-    # Assign each feature to its highest-loading component
-    component_assignments = np.argmax(best_W, axis=1)
+    X = _minmax_scale_rows(numeric_data.values)
+    best_k, component_assignments = _nmf_fit(
+        X, k_min=k_min, k_max=k_max, n_runs=n_runs, max_iter=max_iter, seed=seed
+    )
     group_labels = [f"group_{c + 1}" for c in component_assignments]
 
     feature_ids = numeric_data.index.tolist()
@@ -2127,12 +1853,45 @@ def group_features_nmf(
     return node_table, empty_edge_table
 
 
+def _symmetric_knn_edges(
+    indices: np.ndarray,
+    distances: np.ndarray,
+    k: int,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Undirected edge list from k-NN query results (symmetric union).
+
+    ``indices``/``distances`` are (n, m) neighbour indices and cosine distances,
+    as returned by ``NNDescent.neighbor_graph`` (the query point itself may
+    appear in a row). The first ``k`` non-self neighbours of each row are used.
+    Edge i–j exists if j is among the k-NN of i *or* i is among the k-NN of j;
+    each unordered pair appears once, as ``(min, max)``, sorted. The weight is
+    the cosine similarity ``1 − distance`` clipped at 0 (the larger value when
+    both directions were found).
+
+    Returns
+    -------
+    edges : (n_edges, 2) int array
+    weights : (n_edges,) float array
+    """
+    n = indices.shape[0]
+    rows = np.repeat(np.arange(n)[:, None], indices.shape[1], axis=1)
+    valid = (indices != rows) & (indices >= 0)          # drop self and pynndescent's -1 padding
+    valid &= np.cumsum(valid, axis=1) <= k              # first k real neighbours per row
+    i, j = rows[valid], indices[valid].astype(np.int64)
+    sim = np.clip(1.0 - distances[valid].astype(np.float64), 0.0, None)
+    pairs = pd.DataFrame({"a": np.minimum(i, j), "b": np.maximum(i, j), "w": sim})
+    merged = pairs.groupby(["a", "b"], sort=True)["w"].max()
+    edges = np.column_stack([merged.index.get_level_values("a"), merged.index.get_level_values("b")])
+    return edges.astype(np.int64), merged.to_numpy(dtype=np.float64)
+
+
 def group_features_leiden_knn(
     data: pd.DataFrame,
     n_neighbors: int = 15,
     resolution_min: float = 0.1,
     resolution_max: float = 2.0,
     resolution_steps: int = 20,
+    seed: int = 0,
     output_dir: str = None,
     output_filenames: Dict[str, str] = None,
     datasets: List = None,
@@ -2146,8 +1905,10 @@ def group_features_leiden_knn(
 
     The k-NN graph is constructed with ``pynndescent`` (O(n log n)) using
     cosine distance, which is appropriate for both Z-scored and LFC vectors.
-    Leiden is then run over a sweep of resolution values; the resolution that
-    maximises graph modularity is selected automatically.
+    The undirected graph is the symmetric union of the k-NN lists (i–j is an
+    edge if either is among the other's k nearest neighbours), weighted by
+    cosine similarity. Leiden is then run over a sweep of resolution values;
+    the resolution that maximises graph modularity is selected automatically.
 
     Parameters
     ----------
@@ -2161,6 +1922,8 @@ def group_features_leiden_knn(
         Upper bound of the resolution sweep (default 2.0).
     resolution_steps : int
         Number of resolution values to evaluate (default 20).
+    seed : int
+        Random seed for pynndescent and Leiden (default 0).
     output_dir : str
         Directory to write output files.
     output_filenames : Dict[str, str]
@@ -2178,7 +1941,9 @@ def group_features_leiden_knn(
     -------
     Tuple[pd.DataFrame, pd.DataFrame]
         ``(node_table, edge_table)`` where ``node_table`` is indexed by
-        feature ID with a ``'group'`` column, and ``edge_table`` is empty.
+        feature ID with a ``'group'`` column, and ``edge_table`` is the k-NN
+        graph the communities were found on (``source, target, weight``;
+        weight = cosine similarity).
     """
     try:
         from pynndescent import NNDescent
@@ -2201,24 +1966,15 @@ def group_features_leiden_knn(
             f"Need at least 3 features for k-NN graph; got {n_features}."
         )
 
-    # Build approximate k-NN graph
+    # Build approximate k-NN graph (k+1 neighbours: the query point itself is returned too)
     log.info(f"  Building approximate k-NN graph (n_neighbors={k_eff}, metric='cosine')...")
-    index = NNDescent(X, metric="cosine", n_neighbors=k_eff + 1, random_state=42)
-    indices, distances = index.neighbor_graph  # shape (n, k+1); col 0 = self
+    index = NNDescent(X, metric="cosine", n_neighbors=k_eff + 1, random_state=seed)
+    indices, distances = index.neighbor_graph
 
-    # Convert to igraph for Leiden
-    edges: List[Tuple[int, int]] = []
-    weights: List[float] = []
-    for i in range(n_features):
-        for j_pos in range(1, indices.shape[1]):  # skip self (col 0)
-            j = int(indices[i, j_pos])
-            if j > i:  # upper triangle only → undirected
-                sim = max(0.0, 1.0 - float(distances[i, j_pos]))  # cosine similarity
-                edges.append((i, j))
-                weights.append(sim)
-
-    ig_g = ig.Graph(n=n_features, edges=edges, directed=False)
-    ig_g.es["weight"] = weights
+    # Undirected graph = symmetric union of the k-NN lists
+    edges, weights = _symmetric_knn_edges(indices, distances, k_eff)
+    ig_g = ig.Graph(n=n_features, edges=edges.tolist(), directed=False)
+    ig_g.es["weight"] = weights.tolist()
     log.info(f"  k-NN graph: {n_features} nodes, {len(edges)} edges.")
 
     # Resolution sweep — maximise modularity
@@ -2234,7 +1990,7 @@ def group_features_leiden_knn(
             leidenalg.RBConfigurationVertexPartition,
             weights="weight",
             resolution_parameter=float(res),
-            seed=42,
+            seed=seed,
         )
         mod = partition.modularity
         if mod > best_modularity:
@@ -2286,11 +2042,30 @@ def group_features_leiden_knn(
     n_groups = node_table['group'].nunique()
     log.info(f"  Leiden k-NN grouping complete: {n_groups} groups across {len(node_table)} features.")
 
-    write_integration_file(data=node_table, output_dir=output_dir, filename=output_filenames["node_table"], indexing=True, index_label="node_id")
-    empty_edge_table = pd.DataFrame(columns=['source', 'target', 'weight'])
-    write_integration_file(data=empty_edge_table, output_dir=output_dir, filename=output_filenames["edge_table"], indexing=True, index_label="edge_index")
+    # the graph the communities were found on: the explorer draws it as the run's own network
+    ids = numeric_data.index.to_numpy()
+    edge_table = pd.DataFrame({"source": ids[edges[:, 0]], "target": ids[edges[:, 1]], "weight": weights})
 
-    return node_table, empty_edge_table
+    write_integration_file(data=node_table, output_dir=output_dir, filename=output_filenames["node_table"], indexing=True, index_label="node_id")
+    write_integration_file(data=edge_table, output_dir=output_dir, filename=output_filenames["edge_table"], indexing=True, index_label="edge_index")
+
+    return node_table, edge_table
+
+
+def _row_pearson_correlation(X: np.ndarray) -> np.ndarray:
+    """Pearson correlation matrix between the rows of ``X`` (features x samples).
+
+    Rows are centred and scaled to unit L2 norm, so ``Xn @ Xn.T`` is exactly r.
+    A constant row has r = 0 with every other row (and 1 on the diagonal).
+    """
+    Xc = X - X.mean(axis=1, keepdims=True)
+    norms = np.linalg.norm(Xc, axis=1, keepdims=True)
+    norms[norms == 0] = 1.0
+    Xn = Xc / norms
+    cor = Xn @ Xn.T
+    np.clip(cor, -1.0, 1.0, out=cor)
+    np.fill_diagonal(cor, 1.0)
+    return cor
 
 
 def group_features_wgcna(
@@ -2329,9 +2104,14 @@ def group_features_wgcna(
 
     4. **Hierarchical clustering** on ``1 − TOM`` dissimilarity (average linkage).
 
-    5. **Dynamic tree cut** — cuts the dendrogram using a simplified
-       ``deep_split`` heuristic to detect modules of at least
-       ``min_module_size`` features.
+    5. **Static tree cut** — the dendrogram is cut at a single height. 48
+       evenly spaced candidate heights are scanned from the root down; among
+       the cuts that give at least one cluster of ``min_module_size``
+       features, ``deep_split`` (0–4) picks one (0 = highest such cut, fewer
+       and larger modules; 4 = lowest, more and smaller modules). Clusters
+       smaller than ``min_module_size`` become ``grey``. This is *not* the
+       adaptive Dynamic Tree Cut of the R WGCNA package (which cuts each
+       branch at its own height).
 
     6. **Module merging** — modules whose eigengenes (PC1) are correlated
        above ``1 − merge_cut_height`` are merged.
@@ -2343,9 +2123,6 @@ def group_features_wgcna(
        * ``module_eigengenes.csv`` — ME × sample matrix
        * ``module_membership_kme.csv`` — feature × module kME table
        * ``intramodular_connectivity_kin.csv`` — per-feature kIN
-       * ``module_trait_correlation.pdf`` — ME × trait heatmap
-         (requires ``integrated_metadata`` with numeric columns)
-       * ``gs_vs_mm_plots/`` — GS vs MM scatter for each module × trait pair
 
     Parameters
     ----------
@@ -2362,6 +2139,9 @@ def group_features_wgcna(
         Use signed adjacency (preserves direction of correlation).
     min_module_size : int, default 30
         Minimum number of features per module.
+    deep_split : int, default 2
+        0–4; position of the static cut among the valid candidate heights
+        (higher = lower cut = more, smaller modules).
     merge_cut_height : float, default 0.25
         Modules with ME correlation > ``1 − merge_cut_height`` are merged.
     output_dir : str
@@ -2375,14 +2155,15 @@ def group_features_wgcna(
     integrated_data : pd.DataFrame
         Accepted for API consistency; not used.
     integrated_metadata : pd.DataFrame, optional
-        Sample metadata with numeric trait columns for module-trait correlation.
+        Accepted for API consistency; not used (grouping is label-free).
 
     Returns
     -------
     Tuple[pd.DataFrame, pd.DataFrame]
         ``(node_table, edge_table)`` where ``node_table`` is indexed by
         feature ID with a ``'group'`` column (module assignment), and
-        ``edge_table`` is empty.
+        ``edge_table`` is empty. The TOM dendrogram is saved to
+        ``grouping_structure/wgcna_linkage*`` for the explorer.
     """
     from scipy.cluster.hierarchy import linkage as _linkage, fcluster as _fcluster, dendrogram as _dendrogram
     from scipy.spatial.distance import squareform as _squareform
@@ -2393,8 +2174,6 @@ def group_features_wgcna(
 
     wgcna_dir = os.path.join(output_dir, "wgcna_results")
     os.makedirs(wgcna_dir, exist_ok=True)
-    gs_mm_dir = os.path.join(wgcna_dir, "gs_vs_mm_plots")
-    os.makedirs(gs_mm_dir, exist_ok=True)
 
     # ── Prepare data matrix ───────────────────────────────────────────────────
     numeric_data = data.select_dtypes(include=[np.number]).fillna(0)
@@ -2407,14 +2186,7 @@ def group_features_wgcna(
 
     # ── Step 1: Pearson correlation matrix ────────────────────────────────────
     log.info("WGCNA: Computing Pearson correlation matrix...")
-    # Standardise rows for correlation
-    Xc = X - X.mean(axis=1, keepdims=True)
-    norms = np.linalg.norm(Xc, axis=1, keepdims=True)
-    norms[norms == 0] = 1.0
-    Xn = Xc / norms
-    cor_mat = (Xn @ Xn.T) / (n_samples - 1)
-    np.clip(cor_mat, -1.0, 1.0, out=cor_mat)
-    np.fill_diagonal(cor_mat, 1.0)
+    cor_mat = _row_pearson_correlation(X)
 
     # ── Step 2: Soft-threshold selection ─────────────────────────────────────
     if power is None:
@@ -2528,12 +2300,11 @@ def group_features_wgcna(
     dist_condensed = _squareform(dissimilarity, checks=False)
     Z = _linkage(dist_condensed, method="average")
 
-    # ── Step 6: Dynamic tree cut (simplified) ─────────────────────────────────
-    log.info(f"WGCNA: Cutting dendrogram (min_module_size={min_module_size}, deep_split={deep_split})...")
+    # ── Step 6: Static tree cut (one fcluster height chosen via deep_split) ──
+    log.info(f"WGCNA: Static tree cut (min_module_size={min_module_size}, deep_split={deep_split})...")
     max_height = Z[:, 2].max()
-    _max_height = Z[:, 2].max()
-    log.info(f"WGCNA: dendrogram height range = [0, {_max_height:.4f}]")
-    if _max_height < 0.1:
+    log.info(f"WGCNA: dendrogram height range = [0, {max_height:.4f}]")
+    if max_height < 0.1:
         raise ValueError("WGCNA: dendrogram is nearly flat (max height < 0.1) — "
                         "TOM dissimilarities show little structure; check adjacency/β.")
     # Scan from coarse (near root) to fine (near leaves); skip the exact endpoints
@@ -2555,6 +2326,7 @@ def group_features_wgcna(
             "Consider lowering min_module_size or checking TOM/adjacency."
         )
         raw_labels = np.zeros(n_features, dtype=int)
+        base_height = None
     else:
         # deep_split (0-4) selects position along the coarse→fine scan:
         # 0 → earliest valid cut (largest height, fewer/larger modules)
@@ -2593,7 +2365,7 @@ def group_features_wgcna(
             me_dict[mod_id] = np.zeros(n_samples)
             continue
         mod_X = X[mask]
-        pca = _PCA(n_components=1)
+        pca = _PCA(n_components=1, svd_solver="full")  # exact, deterministic eigengene
         me = pca.fit_transform(mod_X.T).flatten()  # samples × 1 → (n_samples,)
         # Ensure ME is positively correlated with average module expression
         avg = mod_X.mean(axis=0)
@@ -2637,7 +2409,7 @@ def group_features_wgcna(
                 me_dict[mod_id] = np.zeros(n_samples)
                 continue
             mod_X = X[mask]
-            pca = _PCA(n_components=1)
+            pca = _PCA(n_components=1, svd_solver="full")  # exact, deterministic eigengene
             me = pca.fit_transform(mod_X.T).flatten()
             avg = mod_X.mean(axis=0)
             if np.corrcoef(me, avg)[0, 1] < 0:
@@ -2691,6 +2463,13 @@ def group_features_wgcna(
     log.info("WGCNA: Saved module_eigengenes.csv")
 
     # ── Step 12: Dendrogram + module colour bar ───────────────────────────────
+    # the tree the modules were cut from, for the explorer's clustering-tree view
+    save_grouping_structure(output_dir, "wgcna_linkage", pd.DataFrame(Z, columns=["left", "right", "distance", "size"]),
+                            leaf_ids=feature_ids,
+                            meta={"distance_metric": "1 - TOM", "linkage_method": "average",
+                                  "height_cutoff": None if base_height is None else float(base_height),
+                                  "min_module_size": min_module_size, "merge_cut_height": merge_cut_height})
+
     log.info("WGCNA: Plotting cluster dendrogram with module colour bar...")
     viridis_colors = plt.cm.get_cmap("tab20", max(final_n_modules, 1))
     module_colors = [
@@ -2702,8 +2481,9 @@ def group_features_wgcna(
         2, 1, figsize=(max(12, n_features // 50), 6),
         gridspec_kw={"height_ratios": [4, 1]},
     )
-    dend = _dendrogram(Z, ax=ax_dend, no_labels=True, color_threshold=0,
-                       above_threshold_color="gray", link_color_func=lambda k: "gray")
+    with deep_recursion(n_features):  # a chained tree of thousands of features is thousands of levels deep
+        dend = _dendrogram(Z, ax=ax_dend, no_labels=True, color_threshold=0,
+                           above_threshold_color="gray", link_color_func=lambda k: "gray")
     ax_dend.set_title("WGCNA Cluster Dendrogram (1 − TOM dissimilarity)")
     ax_dend.set_ylabel("Height")
     ax_dend.set_xticks([])
@@ -2723,110 +2503,7 @@ def group_features_wgcna(
     plt.close(fig_dend)
     log.info("WGCNA: Saved dendrogram_modules.pdf")
 
-    # ── Step 13: Module-trait correlation heatmap ─────────────────────────────
-    if integrated_metadata is not None and not integrated_metadata.empty and not me_df.empty:
-        log.info("WGCNA: Computing module-trait correlations...")
-        # Align metadata to samples
-        meta_aligned = integrated_metadata.reindex(me_df.index)
-        numeric_traits = meta_aligned.select_dtypes(include=[np.number]).dropna(axis=1, how="all")
-
-        if not numeric_traits.empty:
-            mt_cor = pd.DataFrame(index=me_df.columns, columns=numeric_traits.columns, dtype=float)
-            mt_pval = pd.DataFrame(index=me_df.columns, columns=numeric_traits.columns, dtype=float)
-            from scipy.stats import pearsonr as _pearsonr
-            for me_col in me_df.columns:
-                for trait_col in numeric_traits.columns:
-                    me_vec = me_df[me_col].values
-                    trait_vec = numeric_traits[trait_col].values
-                    valid = ~(np.isnan(me_vec) | np.isnan(trait_vec))
-                    if valid.sum() > 2:
-                        r, p = _pearsonr(me_vec[valid], trait_vec[valid])
-                        mt_cor.loc[me_col, trait_col] = r
-                        mt_pval.loc[me_col, trait_col] = p
-                    else:
-                        mt_cor.loc[me_col, trait_col] = np.nan
-                        mt_pval.loc[me_col, trait_col] = np.nan
-
-            mt_cor = mt_cor.astype(float)
-            mt_pval = mt_pval.astype(float)
-            mt_cor.to_csv(os.path.join(wgcna_dir, "module_trait_correlation.csv"))
-
-            # Heatmap with correlation values and p-value stars
-            fig_mt, ax_mt = plt.subplots(
-                figsize=(max(6, len(numeric_traits.columns) * 1.2),
-                         max(4, len(me_df.columns) * 0.5))
-            )
-            im = ax_mt.imshow(mt_cor.values, cmap="RdBu_r", vmin=-1, vmax=1, aspect="auto")
-            plt.colorbar(im, ax=ax_mt, label="Pearson r")
-            ax_mt.set_xticks(range(len(numeric_traits.columns)))
-            ax_mt.set_xticklabels(numeric_traits.columns, rotation=45, ha="right", fontsize=8)
-            ax_mt.set_yticks(range(len(me_df.columns)))
-            ax_mt.set_yticklabels(me_df.columns, fontsize=8)
-            ax_mt.set_title("Module-Trait Correlation")
-
-            for i, me_col in enumerate(me_df.columns):
-                for j, trait_col in enumerate(numeric_traits.columns):
-                    r_val = mt_cor.loc[me_col, trait_col]
-                    p_val = mt_pval.loc[me_col, trait_col]
-                    if pd.isna(r_val):
-                        continue
-                    stars = "***" if p_val < 0.001 else "**" if p_val < 0.01 else "*" if p_val < 0.05 else ""
-                    ax_mt.text(j, i, f"{r_val:.2f}{stars}", ha="center", va="center",
-                               fontsize=6, color="white" if abs(r_val) > 0.5 else "black")
-
-            fig_mt.tight_layout()
-            fig_mt.savefig(os.path.join(wgcna_dir, "module_trait_correlation.pdf"), bbox_inches="tight")
-            plt.close(fig_mt)
-            log.info("WGCNA: Saved module_trait_correlation.pdf and .csv")
-
-            # ── Step 14: GS vs MM scatter plots ──────────────────────────────
-            log.info("WGCNA: Generating GS vs MM scatter plots...")
-            for me_col in me_df.columns:
-                mod_id_str = me_col.replace("ME", "")
-                try:
-                    mod_id = int(mod_id_str)
-                except ValueError:
-                    continue
-                mod_mask = module_labels == mod_id
-                if mod_mask.sum() < 5:
-                    continue
-                mm_vals = kme_df[me_col].values[mod_mask]
-                mod_feature_ids = [feature_ids[i] for i in range(n_features) if mod_mask[i]]
-
-                for trait_col in numeric_traits.columns:
-                    trait_vec = numeric_traits[trait_col].values
-                    gs_vals = np.array([
-                        float(np.corrcoef(X[i], trait_vec)[0, 1])
-                        if (~np.isnan(trait_vec)).sum() > 2 else 0.0
-                        for i in range(n_features) if mod_mask[i]
-                    ])
-                    valid = ~(np.isnan(mm_vals) | np.isnan(gs_vals))
-                    if valid.sum() < 5:
-                        continue
-
-                    fig_gs, ax_gs = plt.subplots(figsize=(5, 5))
-                    ax_gs.scatter(mm_vals[valid], gs_vals[valid], alpha=0.6, s=20, color="#440154")
-                    if valid.sum() > 2:
-                        from scipy.stats import pearsonr as _pr
-                        r_gs, p_gs = _pr(mm_vals[valid], gs_vals[valid])
-                        ax_gs.set_title(
-                            f"{me_col} vs {trait_col}\nr={r_gs:.3f}, p={p_gs:.2e}",
-                            fontsize=9
-                        )
-                    ax_gs.set_xlabel(f"Module Membership (kME, {me_col})", fontsize=8)
-                    ax_gs.set_ylabel(f"Gene Significance (GS, {trait_col})", fontsize=8)
-                    ax_gs.axhline(0, color="gray", linewidth=0.5)
-                    ax_gs.axvline(0, color="gray", linewidth=0.5)
-                    safe_trait = trait_col.replace("/", "_").replace(" ", "_")
-                    fig_gs.tight_layout()
-                    fig_gs.savefig(
-                        os.path.join(gs_mm_dir, f"{me_col}_{safe_trait}_gs_vs_mm.pdf"),
-                        bbox_inches="tight"
-                    )
-                    plt.close(fig_gs)
-            log.info(f"WGCNA: Saved GS vs MM plots to {gs_mm_dir}/")
-
-    # ── Step 15: Build node table ─────────────────────────────────────────────
+    # ── Step 13: Build node table ─────────────────────────────────────────────
     group_labels_str = [
         f"module_{l}" if l != 0 else "grey"
         for l in module_labels
@@ -2913,7 +2590,8 @@ def group_features(
         One of ``"network_modules"``, ``"hierarchical_clustering"``,
         ``"hdbscan"``, ``"nmf"``, ``"leiden_knn"``, ``"wgcna"``.
     method_params : Dict
-        Sub-block from config for the selected method.
+        ``feature_grouping.params`` from the config. ``seed`` (default 0) is
+        shared by the randomised methods (network_modules, nmf, leiden_knn).
     output_dir : str
         Directory to write output files.
     output_filenames : Dict[str, str]
@@ -2949,6 +2627,9 @@ def group_features(
             datasets=datasets,
             annotation_df=annotation_df,
             submodule_mode=method_params.get('submodule_mode', 'louvain'),
+            module_resolution=method_params.get('resolution', 1.0),
+            max_module_size=method_params.get('max_module_size', 400),
+            seed=method_params.get('seed', 0),
             network_layout=method_params.get('network_layout', None),
             show_network_plot=method_params.get('show_network_plot', False),
         )
@@ -2990,9 +2671,10 @@ def group_features(
         return group_features_nmf(
             data=data,
             k_min=method_params.get('k_min', 2),
-            k_max=method_params.get('k_max', 50),
+            k_max=method_params.get('k_max', 30),
             n_runs=method_params.get('n_runs', 3),
             max_iter=method_params.get('max_iter', 500),
+            seed=method_params.get('seed', 0),
             output_dir=output_dir,
             output_filenames=output_filenames,
             datasets=datasets,
@@ -3008,6 +2690,7 @@ def group_features(
             resolution_min=method_params.get('resolution_min', 0.1),
             resolution_max=method_params.get('resolution_max', 2.0),
             resolution_steps=method_params.get('resolution_steps', 20),
+            seed=method_params.get('seed', 0),
             output_dir=output_dir,
             output_filenames=output_filenames,
             datasets=datasets,
@@ -3137,7 +2820,7 @@ def display_existing_network(
         
         # Create the interactive widget
         widget = _nx_to_plotly_widget(
-            G,
+            _display_graph(G),
             node_color_attr=color_attr,
             node_size_attr="node_size",
             layout=network_layout,
@@ -3155,6 +2838,23 @@ def display_existing_network(
         log.info(f"Node table columns: {node_table.columns.tolist()}")
         log.info(f"Edge table head:\n{edge_table.head()}")
         raise e
+
+def _display_graph(G: nx.Graph) -> nx.Graph:
+    """``G`` with every node but at most ``MAX_DRAWN_EDGES`` edges, for plotting: every node's strongest
+    edges first (``strongest_edges``). The groups and every table use all edges."""
+    edges = nx.to_pandas_edgelist(G)
+    if "weight" not in edges:
+        edges["weight"] = 1.0
+    keep = strongest_edges(edges[["source", "target", "weight"]])
+    if len(keep) == len(edges):
+        return G
+    H = nx.Graph()
+    H.add_nodes_from(G.nodes(data=True))
+    H.add_weighted_edges_from(keep.itertuples(index=False, name=None))
+    log.info(f"Drawing {len(keep):,} of {len(edges):,} edges (every feature's strongest edges first); "
+             "the groups use all edges.")
+    return H
+
 
 def _nx_to_plotly_widget(
     G,
@@ -3439,50 +3139,230 @@ def normalize_mx_polarities(value) -> list[str]:
     return normalized
 
 
-def get_mx_data(
+MX_FEATURE_INFO_COLUMNS = {"row m/z": "mz", "row retention time": "rt"}
+
+# Result files of each MX method (datasets.mx.method), under raw_data/<mx dataset_dir>/<method>/:
+#   standard          <chromatography>/**/*_<positive|negative>_peak-height-filtered-3x-exctrl.csv
+#                     and <chromatography>/**/*library-results.tsv (GNPS2 FBMN), polarity in the file name
+#   everything_bagel  <chromatography>/<POS|NEG>/ with the files below, as named in the GNPS2 task
+#                     (nf_output/feature_finding/feature_finding_results/ and nf_output/feature_library_search/),
+#                     optionally with the task-ID prefix of a GNPS2 file download (<task id>-aligned_features.csv)
+EVERYTHING_BAGEL_QUANT_FILE = "aligned_features.csv"
+EVERYTHING_BAGEL_LIBRARY_FILE = "merged_feature_library_search_results.tsv"
+EVERYTHING_BAGEL_NETWORK_FILE = "filtered_pairs.tsv"        # nf_output/networking/filtered_pairs.tsv
+EVERYTHING_BAGEL_FORMULA_FILE = "formula_consensus.tsv"     # nf_output/formula_prediction/formula_consensus.tsv
+STANDARD_NETWORK_SUFFIX = "filtered_pairs.tsv"              # standard: <CHROM>/**/*_<positive|negative>_filtered_pairs.tsv
+MX_NETWORK_COLUMNS = ("source", "target", "cosine")
+MX_FORMULA_COLUMNS = ("predicted_formula", "formula_source")
+_FILE_POLARITY = {"POS": "positive", "NEG": "negative"}
+
+# Extraction-control filter for everything_bagel tables (datasets.mx.blank_filter). It is the rule
+# JGI applies to the standard "filtered-3x-exctrl" tables: keep a feature that elutes inside the
+# chromatography's retention-time window (minutes) and whose highest sample value exceeds
+# min_fold x its highest extraction-control value. enabled: false keeps every feature; a null
+# min_fold or rt_window skips that part. rt_window is keyed by chromatography folder name.
+MX_BLANK_FILTER_DEFAULTS = {
+    "enabled": True,
+    "blank_pattern": "ExCtrl",
+    "min_fold": 3,
+    "rt_window": {"HILIC": [0.8, 17.5], "C18": [0.5, 10.0]},
+}
+
+
+def blank_filter_settings(blank_filter: Optional[dict]) -> dict:
+    """``datasets.mx.blank_filter`` merged with ``MX_BLANK_FILTER_DEFAULTS`` and checked.
+
+    A configured ``rt_window`` replaces the default windows. In the result, ``rt_window`` is
+    None or ``{chromatography (casefolded): (start, end) or None}``.
+    """
+    settings = {**MX_BLANK_FILTER_DEFAULTS, **(blank_filter or {})}
+    unknown = sorted(set(settings) - set(MX_BLANK_FILTER_DEFAULTS))
+    if unknown:
+        raise ValueError(f"Unknown key(s) {unknown} in datasets.mx.blank_filter; "
+                         f"allowed: {sorted(MX_BLANK_FILTER_DEFAULTS)}.")
+    if not isinstance(settings["enabled"], bool):
+        raise ValueError(f"datasets.mx.blank_filter.enabled must be true or false, not {settings['enabled']!r}.")
+    pattern = settings["blank_pattern"]
+    if not isinstance(pattern, str) or not pattern.strip():
+        raise ValueError(f"datasets.mx.blank_filter.blank_pattern must be a non-empty string, not {pattern!r}.")
+    settings["blank_pattern"] = pattern.strip()
+    fold = settings["min_fold"]
+    if fold is not None and (isinstance(fold, bool) or not isinstance(fold, (int, float)) or fold <= 0):
+        raise ValueError(f"datasets.mx.blank_filter.min_fold must be a positive number or null, not {fold!r}.")
+    windows = settings["rt_window"]
+    if windows is not None:
+        if not isinstance(windows, dict):
+            raise ValueError("datasets.mx.blank_filter.rt_window must map chromatography folder names to "
+                             f"[start, end] in minutes (or be null), not {windows!r}.")
+        checked = {}
+        for chrom, window in windows.items():
+            if window is not None:
+                ok = (isinstance(window, (list, tuple)) and len(window) == 2
+                      and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in window)
+                      and window[0] < window[1])
+                if not ok:
+                    raise ValueError(f"datasets.mx.blank_filter.rt_window.{chrom} must be [start, end] in "
+                                     f"minutes with start < end, or null; got {window!r}.")
+                window = (float(window[0]), float(window[1]))
+            checked[str(chrom).casefold()] = window
+        settings["rt_window"] = checked
+    return settings
+
+
+def blank_filter_mask(quant: pd.DataFrame, rt: pd.Series, chromatography: str, settings: dict,
+                      label: str = "") -> pd.Series:
+    """Features of one peak table that pass the extraction-control filter (``blank_filter_settings``).
+
+    ``quant``: one numeric column per sample (extraction controls included); ``rt``: retention
+    time in minutes, same index. Extraction controls are the columns whose name contains
+    ``blank_pattern`` (case-insensitive); every other column counts as a sample.
+    """
+    keep = pd.Series(True, index=quant.index)
+    if not settings["enabled"]:
+        log.info(f"Blank filter{label}: disabled, keeping all {len(keep)} features.")
+        return keep
+    steps = []
+    windows = settings["rt_window"]
+    if windows is not None:
+        key = chromatography.casefold()
+        if key not in windows:
+            log.warning(f"Blank filter{label}: datasets.mx.blank_filter.rt_window has no window for "
+                        f"chromatography '{chromatography}'; no retention-time window is applied.")
+        elif windows[key] is not None:
+            start, end = windows[key]
+            keep &= pd.to_numeric(rt, errors="coerce").between(start, end)
+            steps.append(f"RT {start:g}-{end:g} min: {int(keep.sum())}")
+    if settings["min_fold"] is not None:
+        is_blank = quant.columns.str.contains(settings["blank_pattern"], case=False, regex=False)
+        if not is_blank.any():
+            raise ValueError(
+                f"Blank filter{label}: no sample column contains '{settings['blank_pattern']}' "
+                "(datasets.mx.blank_filter.blank_pattern), so the extraction-control filter cannot be applied. "
+                "Set blank_pattern to the text that marks extraction controls, or min_fold: null to skip it."
+            )
+        if is_blank.all():
+            raise ValueError(f"Blank filter{label}: every sample column matches "
+                             f"'{settings['blank_pattern']}'; no samples are left.")
+        blank_max = quant.loc[:, is_blank].max(axis=1)
+        sample_max = quant.loc[:, ~is_blank].max(axis=1)
+        keep &= sample_max > settings["min_fold"] * blank_max
+        steps.append(f"> {settings['min_fold']:g}x max of {int(is_blank.sum())} extraction controls: {int(keep.sum())}")
+    log.info(f"Blank filter{label}: {len(keep)} features"
+             + ("".join(f" -> {s}" for s in steps) if steps else " (no checks configured)"))
+    return keep
+
+
+def _mx_feature_ids(ids: pd.Series, chrom: str, polarity_code: str, multigroup: bool) -> pd.Series:
+    """Feature IDs from GNPS row IDs: ``mx_<row ID>``, suffixed ``_<chromatography>_<polarity>`` when
+    several combinations are configured. Non-numeric IDs are kept as they are (before the suffix)."""
+    if pd.api.types.is_numeric_dtype(ids):
+        ids = "mx_" + ids.astype(str)
+    ids = ids.astype(str)
+    return ids + f"_{chrom.lower()}_{polarity_code.lower()}" if multigroup else ids
+
+
+def _mx_polarity_dir(input_dir: str, chrom: str, polarity_code: str) -> Optional[Path]:
+    """``<input_dir>/<chrom>/<POS|NEG>`` (folder name matched case-insensitively), or None."""
+    chrom_dir = Path(os.path.expanduser(input_dir)) / chrom
+    if not chrom_dir.is_dir():
+        return None
+    matches = [p for p in chrom_dir.iterdir() if p.is_dir() and p.name.casefold() == polarity_code.casefold()]
+    if len(matches) > 1:
+        raise ValueError(f"Several polarity folders for {polarity_code} in {chrom_dir}: {[p.name for p in matches]}.")
+    return matches[0] if matches else None
+
+
+def _everything_bagel_file(pol_dir: Optional[Path], name: str) -> Optional[Path]:
+    """The Everything Bagel result ``name`` in ``pol_dir``: named as in the GNPS2 task or with the
+    task-ID prefix of a GNPS2 file download (``<task id>-<name>``). Several matches are an error."""
+    if pol_dir is None:
+        return None
+    found = sorted(p for p in pol_dir.iterdir() if p.is_file() and (p.name == name or p.name.endswith(f"-{name}")))
+    if len(found) > 1:
+        raise ValueError(f"Several {name} files in {pol_dir}: {[p.name for p in found]}. Keep one.")
+    return found[0] if found else None
+
+
+def _mx_quant_files(input_dir: str, chrom: str, polarity_code: str, method: str) -> tuple[list[str], str]:
+    """Quant tables of one chromatography/polarity, and the pattern searched (for messages)."""
+    if method == "everything_bagel":
+        pattern = str(Path(input_dir) / chrom / polarity_code / f"[<task id>-]{EVERYTHING_BAGEL_QUANT_FILE}")
+        path = _everything_bagel_file(_mx_polarity_dir(input_dir, chrom, polarity_code), EVERYTHING_BAGEL_QUANT_FILE)
+        return ([str(path)] if path is not None else []), pattern
+    suffix = f"_{_FILE_POLARITY[polarity_code]}_peak-height-filtered-3x-exctrl.csv"
+    pattern = str(Path(input_dir) / chrom / "**" / f"*{suffix}")
+    return sorted(glob.glob(os.path.expanduser(pattern), recursive=True)), pattern
+
+
+def _check_adduct_polarity(adducts: pd.Series, polarity_code: str, path: str) -> None:
+    """Everything Bagel adducts end in the charge sign (``[M-H]1-``); most must match the folder's polarity."""
+    signs = adducts.dropna().astype(str).str.strip().str[-1]
+    signs = signs[signs.isin(["+", "-"])]
+    if signs.empty:
+        return
+    expected = "+" if polarity_code == "POS" else "-"
+    if (signs == expected).mean() < 0.5:
+        raise ValueError(
+            f"{path} sits in a {polarity_code} folder, but {int((signs != expected).sum())} of its "
+            f"{len(signs)} adducts have charge '{'-' if expected == '+' else '+'}'. Move it to the "
+            "folder of its polarity."
+        )
+
+
+def _read_everything_bagel_quant(path: str, chrom: str, polarity_code: str, blank_filter: dict) -> pd.DataFrame:
+    """Everything Bagel ``aligned_features.csv`` as a standard-shaped peak table.
+
+    Keeps the monoisotopic (M+0) features that pass the extraction-control filter, with
+    ``row ID``, ``row m/z``, ``row retention time`` and one peak-area column per sample
+    (named after the sample file, ``.mzML`` and `` Peak area`` removed).
+    """
+    table = pd.read_csv(path)
+    required = ["row ID", *MX_FEATURE_INFO_COLUMNS, "isotope", "adduct"]
+    missing = [c for c in required if c not in table.columns]
+    if missing:
+        raise ValueError(f"Everything Bagel table {path} is missing column(s) {missing}.")
+    area_cols = [c for c in table.columns if c.endswith(" Peak area")]
+    if not area_cols:
+        raise ValueError(f"Everything Bagel table {path} has no '<sample> Peak area' columns.")
+    _check_adduct_polarity(table["adduct"], polarity_code, path)
+    label = f" ({chrom} {polarity_code})"
+    isotope = table["isotope"].astype("string").str.strip()
+    mono = isotope.isna() | isotope.isin(["", "M+0"])
+    log.info(f"Everything Bagel{label}: {len(table)} features, {int(mono.sum())} monoisotopic (M+0); "
+             f"{int((~mono).sum())} isotope features dropped.")
+    table = table[mono]
+    quant = table[area_cols].apply(pd.to_numeric, errors="coerce")
+    keep = blank_filter_mask(quant, table["row retention time"], chrom, blank_filter, label)
+    table = table.loc[keep, ["row ID", *MX_FEATURE_INFO_COLUMNS, *area_cols]]
+    table.columns = [c.removesuffix(" Peak area") for c in table.columns]
+    return table
+
+
+def _read_mx_peak_tables(
     input_dir: str,
-    output_dir: str,
-    output_filename: str,
     chromatography,
     polarity,
-    datatype: str = "peak-height",
-    filtered_mx: bool = True,
-) -> pd.DataFrame:
+    method: str = prep.DEFAULT_MX_METHOD,
+    blank_filter: Optional[dict] = None,
+) -> list[pd.DataFrame]:
     """
-    Load MX data from extracted files, optionally filtered.
+    Read every configured MX peak table (one per chromatography/polarity file) of one method.
 
-    Args:
-        input_dir (str): Input directory containing MX data.
-        output_dir (str): MX data directory.
-        output_filename (str): Output filename for MX data.
-        chromatography (str or list[str]): Configured chromatography folder(s).
-        polarity (str or list[str]): Configured polarity or polarities (POS/NEG).
-        datatype (str): Data type.
-        filtered_mx (bool): Use filtered data.
-        overwrite (bool): Overwrite existing results.
-
-    Returns:
-        pd.DataFrame: MX data matrix.
+    Each returned table has ``CompoundID`` (feature ID; ``mx_<row ID>``, suffixed with
+    ``_<chromatography>_<polarity>`` when several combinations are configured), the
+    feature's ``mz`` and ``rt`` (from ``row m/z`` / ``row retention time``), and one
+    column per sample. ``standard`` tables are used as supplied (JGI already filtered them);
+    ``everything_bagel`` tables are reduced to monoisotopic features that pass ``blank_filter``.
     """
-
+    prep._check_choice(method, prep.MX_METHODS, "datasets.mx.method")
+    blank = blank_filter_settings(blank_filter) if method == "everything_bagel" else None
     chromatographies = normalize_mx_config_values(chromatography, "chromatography")
     polarities = normalize_mx_polarities(polarity)
-    if datatype == "peak-area":
-        datatype = "quant"
-    if filtered_mx and datatype == "quant":
-        log.info("Quant (peak area) data is not filtered. Please use peak-height as 'datatype'.")
-        return None
     multigroup = len(chromatographies) > 1 or len(polarities) > 1
-    datasets = []
+    tables = []
     for chrom in chromatographies:
         for polarity_code in polarities:
-            file_polarity = "positive" if polarity_code == "POS" else "negative"
-            suffix = (
-                f"_{file_polarity}_{datatype}-filtered-3x-exctrl.csv"
-                if filtered_mx else f"_{file_polarity}_{datatype}.csv"
-            )
-            pattern = str(Path(input_dir) / chrom / "**" / f"*{suffix}")
-            files = sorted(glob.glob(os.path.expanduser(pattern), recursive=True))
+            files, pattern = _mx_quant_files(input_dir, chrom, polarity_code, method)
             if not files:
                 log.warning(
                     "No MX data files found for chromatography=%s, polarity=%s "
@@ -3492,28 +3372,59 @@ def get_mx_data(
                 continue
 
             for mx_data_file in files:
-                mx_data = pd.read_csv(mx_data_file)
-                if datatype == "peak-height":
+                if method == "everything_bagel":
+                    mx_data = _read_everything_bagel_quant(mx_data_file, chrom, polarity_code, blank)
+                else:
+                    mx_data = pd.read_csv(mx_data_file)
                     mx_data.columns = mx_data.columns.str.replace(" Peak height", "")
-                elif datatype == "peak-area":
-                    mx_data.columns = mx_data.columns.str.replace(" Peak area", "")
                 mx_data.columns = mx_data.columns.str.replace(".mzML", "")
                 mx_data = mx_data.rename(columns={mx_data.columns[0]: "CompoundID"})
-                mx_data = mx_data.drop(columns=["row m/z", "row retention time"])
+                missing = [c for c in MX_FEATURE_INFO_COLUMNS if c not in mx_data.columns]
+                if missing:
+                    raise ValueError(f"MX peak table {mx_data_file} is missing column(s) {missing}.")
+                mx_data = mx_data.rename(columns=MX_FEATURE_INFO_COLUMNS)
                 mx_data = mx_data.drop(
                     columns=[col for col in mx_data.columns if "Unnamed" in col]
                 )
-                feature_ids = mx_data["CompoundID"]
-                if pd.api.types.is_numeric_dtype(feature_ids):
-                    feature_ids = "mx_" + feature_ids.astype(str)
-                if multigroup:
-                    mx_data["CompoundID"] = (
-                        feature_ids.astype(str)
-                        + f"_{chrom.lower()}_{polarity_code.lower()}"
-                    )
-                else:
-                    mx_data["CompoundID"] = feature_ids.astype(str)
-                datasets.append(mx_data)
+                mx_data["CompoundID"] = _mx_feature_ids(mx_data["CompoundID"], chrom, polarity_code, multigroup)
+                tables.append(mx_data)
+    return tables
+
+
+def get_mx_data(
+    input_dir: str,
+    output_dir: str,
+    output_filename: str,
+    chromatography,
+    polarity,
+    method: str = prep.DEFAULT_MX_METHOD,
+    blank_filter: Optional[dict] = None,
+) -> pd.DataFrame:
+    """
+    Load the MX data matrix of one method (``_read_mx_peak_tables``).
+
+    The feature m/z and retention time are not part of the data matrix; they are read
+    by ``get_mx_feature_info`` into the annotation table (``mz``/``rt``).
+
+    Args:
+        input_dir (str): The method's input directory (``raw_data/<mx dataset_dir>/<method>``).
+        output_dir (str): MX data directory.
+        output_filename (str): Output filename for MX data.
+        chromatography (str or list[str]): Configured chromatography folder(s).
+        polarity (str or list[str]): Configured polarity or polarities (POS/NEG).
+        method (str): ``datasets.mx.method`` (``prep.MX_METHODS``).
+        blank_filter (dict): ``datasets.mx.blank_filter`` (everything_bagel only).
+
+    Returns:
+        pd.DataFrame: MX data matrix (``CompoundID`` + one column per sample).
+    """
+
+    chromatographies = normalize_mx_config_values(chromatography, "chromatography")
+    polarities = normalize_mx_polarities(polarity)
+    datasets = [
+        table.drop(columns=list(MX_FEATURE_INFO_COLUMNS.values()))
+        for table in _read_mx_peak_tables(input_dir, chromatographies, polarities, method, blank_filter)
+    ]
 
     if not datasets:
         raise FileNotFoundError(
@@ -3529,10 +3440,33 @@ def get_mx_data(
         indexing=False,
     )
     log.info(
-        "MX data loaded for chromatographies=%s and polarities=%s.",
-        chromatographies, polarities,
+        "MX data (%s, %s) loaded for chromatographies=%s and polarities=%s.",
+        method, prep.MX_METHOD_QUANTITY[method], chromatographies, polarities,
     )
     return mx_data
+
+
+def get_mx_feature_info(
+    input_dir: str,
+    chromatography,
+    polarity,
+    method: str = prep.DEFAULT_MX_METHOD,
+    blank_filter: Optional[dict] = None,
+) -> pd.DataFrame:
+    """
+    Per-feature m/z and retention time from the same peak tables ``get_mx_data`` reads.
+
+    Returns:
+        pd.DataFrame: indexed by feature ID (``CompoundID``) with float columns ``mz``
+        and ``rt``; empty when no peak table is found.
+    """
+    tables = _read_mx_peak_tables(input_dir, chromatography, polarity, method, blank_filter)
+    cols = list(MX_FEATURE_INFO_COLUMNS.values())
+    if not tables:
+        return pd.DataFrame(columns=cols, dtype=float)
+    info = pd.concat([t[["CompoundID", *cols]] for t in tables], ignore_index=True)
+    info = info.drop_duplicates("CompoundID").set_index("CompoundID")
+    return info.apply(pd.to_numeric, errors="coerce")
 
 
 def get_tx_data(
@@ -3654,103 +3588,163 @@ def _validate_annotation_gene_ids(annotation_df: pd.DataFrame, gff_quant_id: str
         log.info(annotation_df[gff_quant_id].tolist()[:10])
         raise ValueError("No matching gene IDs found between raw data and annotations, something is wrong.")
 
-def _validate_gff_attributes(
-    raw_data_dir: str,
-    gff_quant_id: str,
-    gff_annot_id: str,
-    gff_table: Optional[pd.DataFrame] = None,
-) -> None:
+GFF_COLUMNS = ["seqname", "source", "feature", "start", "end", "score", "strand", "frame", "attributes"]
+GENE_COORDINATE_COLUMNS = ["gene_id", "seqid", "start", "end", "strand", "product", "name"]
+# GFF products that carry no function ("hypothetical protein", ...): not used as names
+PLACEHOLDER_PRODUCT_RE = re.compile(
+    r"^\s*((conserved\s+)?(hypothetical|predicted|expressed|uncharacteri[sz]ed|unknown)(\s+protein)?"
+    r"|protein\s+of\s+unknown\s+function)\s*$",
+    re.IGNORECASE,
+)
+
+
+def read_gff(raw_dir: str, feature_type: Optional[str] = None, label: str = "") -> pd.DataFrame:
     """
-    Validate that ``gff_quant_id`` and ``gff_annot_id`` appear as GFF3
-    info-column attributes in the GFF3 file found under ``raw_data_dir``.
-
-    When ``gff_quant_id == gff_annot_id`` no ID bridging is required and no
-    GFF3 file is needed, so this function returns immediately without reading
-    any file.  A GFF3 file is only required (and validated) when the two IDs
-    differ, because that is the only case where the GFF3 is actually used to
-    build the ``annot_id -> quant_id`` mapping.
-
-    If ``gff_table`` is supplied (a pre-parsed flat DataFrame produced by
-    ``TX.load_gff()``) it is used directly instead of re-reading the file.
-
-    Args:
-        raw_data_dir (str): Directory that may contain a ``*.gff3`` file.
-        gff_quant_id (str): GFF9 attribute expected in counts.csv first column.
-        gff_annot_id (str): GFF9 attribute expected in annotation file first column.
-        gff_table (pd.DataFrame, optional): Pre-parsed GFF3 flat table from
-            ``TX.load_gff()``.  When provided the file is not re-read.
-
-    Raises:
-        FileNotFoundError: If ``gff_quant_id != gff_annot_id`` and no GFF3
-            file is found in ``raw_data_dir``.
-        ValueError: If either attribute is absent from all GFF3 info columns
-            (only checked when ``gff_quant_id != gff_annot_id``).
+    The ``*.gff3`` file of ``raw_dir`` as a flat table of the nine GFF3 columns (``GFF_COLUMNS``,
+    all strings). With ``feature_type`` (column 3, e.g. ``gene``, ``mRNA``, ``CDS``) only those
+    rows are kept. Empty (with a warning) when there is no ``*.gff3`` file; several files are
+    an error.
     """
-    if gff_quant_id == gff_annot_id:
-        log.info(
-            f"gff_quant_id == gff_annot_id ('{gff_quant_id}'); "
-            "no GFF3 ID bridge needed -- skipping GFF3 validation."
-        )
-        return
-
-    quant_tag = f"{gff_quant_id}="
-    annot_tag = f"{gff_annot_id}="
-
-    # Use pre-parsed table when available
-    if gff_table is not None and not gff_table.empty:
-        info_series = gff_table["attributes"].dropna()
-        found_quant = info_series.str.contains(quant_tag, regex=False).any()
-        found_annot = info_series.str.contains(annot_tag, regex=False).any()
-        source_name = "pre-parsed gff_table"
+    files = sorted(glob.glob(os.path.join(raw_dir, "*.gff3")))
+    if len(files) > 1:
+        raise ValueError(f"Several *.gff3 files in {raw_dir}: {[os.path.basename(f) for f in files]}. "
+                         "Keep one.")
+    if not files:
+        log.warning(f"{label}: no *.gff3 file in {raw_dir}; no GFF ID bridge and no genome context.")
+        return pd.DataFrame(columns=GFF_COLUMNS)
+    rows = []
+    with open(files[0], "r") as fh:
+        for line in fh:
+            if line.startswith("#") or not line.strip():
+                continue
+            fields = line.rstrip("\n").split("\t")
+            if len(fields) >= 9:
+                rows.append(fields[:9])
+    gff = pd.DataFrame(rows, columns=GFF_COLUMNS)
+    if feature_type:
+        before = len(gff)
+        gff = gff[gff["feature"] == feature_type].reset_index(drop=True)
+        log.info(f"{label}: {os.path.basename(files[0])}: {len(gff)}/{before} rows of type '{feature_type}'.")
     else:
-        gff_files = glob.glob(os.path.join(raw_data_dir, "*.gff3"))
-        if not gff_files:
-            raise FileNotFoundError(
-                f"gff_quant_id='{gff_quant_id}' differs from gff_annot_id='{gff_annot_id}' "
-                f"but no *.gff3 file was found in {raw_data_dir}. "
-                "A GFF3 file is required to build the ID bridge."
-            )
-        gff_file = gff_files[0]
-        source_name = os.path.basename(gff_file)
-        found_quant = False
-        found_annot = False
-        with open(gff_file, "r") as fh:
-            for line in fh:
-                if line.startswith("#") or line.strip() == "":
-                    continue
-                fields = line.split("\t")
-                if len(fields) < 9:
-                    continue
-                info = fields[8]
-                if not found_quant and quant_tag in info:
-                    found_quant = True
-                if not found_annot and annot_tag in info:
-                    found_annot = True
-                if found_quant and found_annot:
-                    break
+        log.info(f"{label}: {os.path.basename(files[0])}: {len(gff)} rows (no feature-type filter).")
+    return gff
 
-    errors = []
-    if not found_quant:
-        errors.append(
-            f"gff_quant_id='{gff_quant_id}' was not found as a GFF3 attribute "
-            f"in {source_name}. "
-            "Check that this attribute name matches the GFF3 info column exactly "
-            "(e.g. 'ID', 'locus_tag', 'Name')."
-        )
-    if not found_annot:
-        errors.append(
-            f"gff_annot_id='{gff_annot_id}' was not found as a GFF3 attribute "
-            f"in {source_name}. "
-            "Check that this attribute name matches the GFF3 info column exactly."
-        )
-    if errors:
-        raise ValueError("\n".join(errors))
 
-    log.info(
-        f"GFF3 attribute validation passed: "
-        f"gff_quant_id='{gff_quant_id}', gff_annot_id='{gff_annot_id}' "
-        f"both found in {source_name}"
-    )
+def gff_attribute(attributes: pd.Series, key: str) -> pd.Series:
+    """The value of GFF3 attribute ``key`` in each attributes cell (URL-decoded, stripped), NaN where absent."""
+    vals = attributes.astype(str).str.extract(rf"(?:^|;)\s*{re.escape(key)}=([^;]*)", expand=False).str.strip()
+    vals = vals.where(vals != "")
+    return vals.map(lambda v: unquote(v) if isinstance(v, str) else v)
+
+
+def _validate_gff_attributes(gff_quant_id: str, gff_annot_id: str, gff_table: Optional[pd.DataFrame]) -> None:
+    """When ``gff_quant_id`` differs from ``gff_annot_id`` the GFF bridges them: both attributes must
+    occur in ``gff_table`` (``read_gff``). Nothing to check when they are the same."""
+    if gff_quant_id == gff_annot_id:
+        log.info(f"gff_quant_id == gff_annot_id ('{gff_quant_id}'); no GFF3 ID bridge needed.")
+        return
+    if gff_table is None or gff_table.empty:
+        raise FileNotFoundError(
+            f"gff_quant_id='{gff_quant_id}' differs from gff_annot_id='{gff_annot_id}', but there are no GFF3 "
+            "rows to bridge them (no *.gff3 file, or none of gff_feature_type)."
+        )
+    missing = [k for k in dict.fromkeys((gff_quant_id, gff_annot_id))
+               if gff_attribute(gff_table["attributes"], k).isna().all()]
+    if missing:
+        raise ValueError(f"GFF3 attribute(s) {missing} occur on no GFF3 row (of gff_feature_type). Check the "
+                         "attribute names in column 9 (e.g. 'ID', 'locus_tag', 'Name').")
+    log.info(f"GFF3 attributes '{gff_quant_id}' and '{gff_annot_id}' found.")
+
+
+def gene_coordinates(gff_table: Optional[pd.DataFrame], gff_quant_id: str, prefix: str,
+                     annotation_table: Optional[pd.DataFrame] = None) -> pd.DataFrame:
+    """
+    One row per gene of the GFF (the quantification ID ``gff_quant_id``), indexed by its
+    feature ID (``<prefix>_<id>``), with ``GENE_COORDINATE_COLUMNS``:
+
+    * ``seqid``, ``start`` (min), ``end`` (max; int64), ``strand`` ('.' when the gene's rows
+      disagree): several rows of one gene (isoforms, exons) are merged.
+    * ``product``: the ``product`` or ``product_name`` attribute; placeholders such as
+      'hypothetical protein' count as missing.
+    * ``name``: the gene's first ``annot.NAME_COLUMNS`` value in ``annotation_table`` (indexed
+      by feature ID), else ``product``.
+
+    Empty when ``gff_table`` is empty.
+    """
+    from tools import annotation_types as annot
+
+    empty = pd.DataFrame(columns=GENE_COORDINATE_COLUMNS, index=pd.Index([], name="feature_id"))
+    if gff_table is None or gff_table.empty:
+        return empty
+    attrs = gff_table["attributes"]
+    product = gff_attribute(attrs, "product").fillna(gff_attribute(attrs, "product_name"))
+    product = product.where(~product.fillna("").str.match(PLACEHOLDER_PRODUCT_RE))
+    rows = pd.DataFrame({
+        "gene_id": gff_attribute(attrs, gff_quant_id),
+        "seqid": gff_table["seqname"].astype(str),
+        "start": pd.to_numeric(gff_table["start"], errors="coerce"),
+        "end": pd.to_numeric(gff_table["end"], errors="coerce"),
+        "strand": gff_table["strand"].astype(str).str.strip(),
+        "product": product,
+    })
+    ok = rows["gene_id"].notna() & rows["start"].notna() & rows["end"].notna()
+    if (~ok).any():
+        log.info(f"{int((~ok).sum())}/{len(rows)} GFF rows have no '{gff_quant_id}' or no coordinates; skipped.")
+    rows = rows[ok]
+    if rows.empty:
+        log.warning(f"No GFF row carries '{gff_quant_id}'; no genome coordinates.")
+        return empty
+    g = rows.groupby("gene_id", sort=False)
+    out = g.agg(seqid=("seqid", "first"), start=("start", "min"), end=("end", "max"),
+                product=("product", "first"))
+    n_seq = g["seqid"].nunique()
+    if (n_seq > 1).any():
+        log.warning(f"{int((n_seq > 1).sum())} genes span several sequences; their first sequence is used.")
+    strand = g["strand"].first()
+    mixed = g["strand"].nunique() > 1
+    out["strand"] = strand.where(~mixed, ".")
+    out["start"] = out["start"].astype("int64")
+    out["end"] = out["end"].astype("int64")
+    out = out.reset_index()
+    out.index = pd.Index([gid if str(gid).startswith(f"{prefix}_") else f"{prefix}_{gid}" for gid in out["gene_id"]],
+                         name="feature_id")
+    names = pd.Series("", index=out.index, dtype=object)
+    if annotation_table is not None and not annotation_table.empty:
+        table = annotation_table.reindex(out.index)
+        names = annot.first_names(table, annot.name_columns(table.columns))
+    out["name"] = names.where(names != "", out["product"])
+    log.info(f"Genome coordinates: {len(out)} genes on {out['seqid'].nunique()} sequences; "
+             f"{int(out['product'].notna().sum())} with a GFF product, {int(out['name'].notna().sum())} named.")
+    return out[GENE_COORDINATE_COLUMNS]
+
+
+def _aggregate_annotation_rows(df: pd.DataFrame, key: str, join_unique: Callable) -> pd.DataFrame:
+    """
+    Collapse an annotation file to one row per ``key``.
+
+    Explicit ID/name pairs (``annotation_types.EXPLICIT_ID_NAME_PAIRS``, e.g. goAcc/goName,
+    iprId/iprDesc) are aggregated together: unique (ID, name) pairs sorted by ID, so the
+    ';;'-joined names stay aligned with the ';;'-joined IDs. Every other column is
+    aggregated independently with ``join_unique``.
+    """
+    from tools import annotation_types as annot
+
+    pairs = [(i, n) for i, n, _ in annot.explicit_id_types(df.columns) if n is not None and i != key]
+    paired = {c for pair in pairs for c in pair}
+    other = [c for c in df.columns if c != key and c not in paired]
+    keys = pd.Index(sorted(df[key].dropna().unique()), name=key)
+    out = df.groupby(key)[other].agg(join_unique) if other else pd.DataFrame(index=keys)
+    for id_col, name_col in pairs:
+        sub = df[[key, id_col, name_col]].copy()
+        sub[id_col] = sub[id_col].astype("string").str.strip()
+        sub = sub[sub[id_col].notna() & (sub[id_col] != "")]
+        sub[name_col] = sub[name_col].astype("string").str.strip().fillna("")
+        sub = sub.drop_duplicates([key, id_col]).sort_values([key, id_col])
+        grouped = sub.groupby(key)
+        out[id_col] = grouped[id_col].agg(";;".join)
+        out[name_col] = grouped[name_col].agg(";;".join)
+    out = out.reindex(keys).fillna("")
+    return out[[c for c in df.columns if c != key]].reset_index()
 
 
 def _process_generic_annotations(
@@ -3764,14 +3758,12 @@ def _process_generic_annotations(
     them on their first column (``gff_annot_id``), and optionally remap the
     ID column to ``gff_quant_id`` values via a GFF3 bridge scan.
 
-    When ``gff_quant_id == gff_annot_id`` no GFF3 file is needed.  When they
-    differ, the GFF3 is scanned once to build an ``annot_id -> quant_id``
-    bridge.  All columns from every annotation file are kept as-is; no
-    column selection or renaming is performed beyond the ID column.
-
-    If ``gff_table`` is supplied (a pre-parsed flat DataFrame produced by
-    ``TX.load_gff()``) it is used for the ID bridge instead of re-reading
-    the GFF3 file from disk.
+    When ``gff_quant_id == gff_annot_id`` no GFF3 is needed.  When they
+    differ, ``gff_table`` (``read_gff``) bridges ``annot_id -> quant_id``:
+    unmapped rows are dropped and the annotation IDs of one gene (e.g. the
+    isoforms of one ``Parent``) are merged into one row per gene. All columns
+    from every annotation file are kept; no column selection or renaming is
+    performed beyond the ID column.
 
     Args:
         raw_data_dir (str): Directory containing ``*_annotation_table.tsv``
@@ -3781,15 +3773,14 @@ def _process_generic_annotations(
             renamed to this value if it does not already match.
         gff_quant_id (str): GFF9 attribute whose values appear as the first
             column of ``counts.csv`` / ``peak-height.csv``.  When this differs
-            from ``gff_annot_id``, the GFF3 is scanned to build an
-            ``annot_id -> quant_id`` bridge and the ID column is remapped.
-        gff_table (pd.DataFrame, optional): Pre-parsed GFF3 flat table from
-            ``TX.load_gff()``.  When provided the file is not re-read for the
-            ID bridge step.
+            from ``gff_annot_id``, ``gff_table`` bridges the two and a
+            ``gff_quant_id`` column is added.
+        gff_table (pd.DataFrame, optional): GFF3 table (``read_gff``); required
+            when the two IDs differ.
 
     Returns:
-        pd.DataFrame: Merged annotation table with ``gff_quant_id`` as the
-            first column (containing ``gff_quant_id`` values) and all
+        pd.DataFrame: Merged annotation table with a ``gff_quant_id`` column
+            (one row per gene when the IDs differ) and all
             annotation columns from every input file.  Returns an empty
             DataFrame with a ``gff_quant_id`` column when no annotation
             files are found.
@@ -3802,6 +3793,10 @@ def _process_generic_annotations(
             if str(x).strip() and str(x).strip().lower() not in ("nan", "none", "")
         })
         return ";;".join(unique_vals) if unique_vals else ""
+
+    def _join_split_unique(series: pd.Series) -> str:
+        """Merge already ';;'-joined cells: the unique non-empty values of all of them, ';;'-joined."""
+        return _join_unique(pd.Series([v for x in series.dropna() for v in str(x).split(";;")], dtype=object))
 
     annotation_files = glob.glob(os.path.join(raw_data_dir, "*_annotation_table.tsv"))
 
@@ -3816,7 +3811,8 @@ def _process_generic_annotations(
     processed_dfs: List[pd.DataFrame] = []
     for file_path in annotation_files:
         try:
-            df = pd.read_csv(file_path, sep="\t", low_memory=False)
+            # JGI portal tables write SQL NULL as '\N'
+            df = pd.read_csv(file_path, sep="\t", low_memory=False, na_values=["\\N"])
         except Exception as exc:
             log.warning(f"  Could not read {os.path.basename(file_path)}: {exc}")
             continue
@@ -3836,11 +3832,7 @@ def _process_generic_annotations(
         # Aggregate duplicate rows
         annot_cols = [c for c in df.columns if c != gff_annot_id]
         if annot_cols:
-            df = (
-                df.groupby(gff_annot_id)[annot_cols]
-                .agg(_join_unique)
-                .reset_index()
-            )
+            df = _aggregate_annotation_rows(df, gff_annot_id, _join_unique)
         else:
             df = df[[gff_annot_id]].drop_duplicates()
 
@@ -3873,72 +3865,35 @@ def _process_generic_annotations(
             f"gff_quant_id ('{gff_quant_id}') differs from gff_annot_id ('{gff_annot_id}'); "
             "building annot_id -> quant_id bridge from GFF3"
         )
-        quant_tag = f"{gff_quant_id}="
-        annot_tag = f"{gff_annot_id}="
-        # Keys = gff_annot_id values (str), Values = gff_quant_id values (str)
-        annot_to_quant: Dict[str, str] = {}
-
-        if gff_table is not None and not gff_table.empty:
-            # Use the pre-parsed table — no file I/O needed
-            log.info("  Using pre-parsed gff_table for ID bridge")
-            for _, row in gff_table.iterrows():
-                info = str(row.get("attributes", ""))
-                if quant_tag not in info or annot_tag not in info:
-                    continue
-                quant_m = re.search(rf"(?:^|;){re.escape(gff_quant_id)}=([^;]+)", info)
-                annot_m = re.search(rf"(?:^|;){re.escape(gff_annot_id)}=([^;]+)", info)
-                if quant_m and annot_m:
-                    annot_to_quant[annot_m.group(1).strip()] = quant_m.group(1).strip()
-        else:
-            gff_files = glob.glob(os.path.join(raw_data_dir, "*.gff3"))
-            if not gff_files:
-                raise FileNotFoundError(
-                    f"gff_quant_id ('{gff_quant_id}') differs from gff_annot_id "
-                    f"('{gff_annot_id}') but no *.gff3 file was found in "
-                    f"{raw_data_dir} to build the ID bridge."
-                )
-            gff_file = gff_files[0]
-            log.info(
-                f"Building annot_id -> quant_id bridge from {os.path.basename(gff_file)} "
-                f"('{gff_annot_id}' -> '{gff_quant_id}')"
+        if gff_table is None or gff_table.empty:
+            raise FileNotFoundError(
+                f"gff_quant_id ('{gff_quant_id}') differs from gff_annot_id ('{gff_annot_id}') but there are "
+                "no GFF3 rows to bridge them."
             )
-            with open(gff_file, "r") as fh:
-                for line in fh:
-                    if line.startswith("#") or not line.strip():
-                        continue
-                    fields = line.split("\t")
-                    if len(fields) < 9:
-                        continue
-                    info = fields[8]
-                    if quant_tag not in info or annot_tag not in info:
-                        continue
-                    quant_m = re.search(rf"(?:^|;){re.escape(gff_quant_id)}=([^;]+)", info)
-                    annot_m = re.search(rf"(?:^|;){re.escape(gff_annot_id)}=([^;]+)", info)
-                    if quant_m and annot_m:
-                        annot_to_quant[annot_m.group(1).strip()] = quant_m.group(1).strip()
-
+        bridge = pd.DataFrame({"annot": gff_attribute(gff_table["attributes"], gff_annot_id),
+                               "quant": gff_attribute(gff_table["attributes"], gff_quant_id)}).dropna()
+        bridge = bridge.drop_duplicates()
+        n_multi = int(bridge["annot"].duplicated().sum())
+        if n_multi:
+            log.warning(f"  {n_multi} '{gff_annot_id}' values sit on rows of several '{gff_quant_id}' values; "
+                        "the first is used.")
+        annot_to_quant = dict(zip(bridge["annot"][~bridge["annot"].duplicated()],
+                                  bridge["quant"][~bridge["annot"].duplicated()]))
         log.info(f"  Bridge built: {len(annot_to_quant)} annot_id -> quant_id mappings")
-        if not annot_to_quant:
-            log.warning(
-                f"  No mappings found — check that both '{gff_quant_id}' and "
-                f"'{gff_annot_id}' appear together on the same GFF3 feature rows."
-            )
-
-        # Cast both sides to str so int64 vs str mismatches don't silently produce NaN.
-        annot_to_quant_str = {str(k): str(v) for k, v in annot_to_quant.items()}
-        # Insert gff_quant_id as the second column so the table has both IDs:
-        #   col 0: gff_annot_id  (e.g. proteinId=16019)  — matches annotation files
-        #   col 1: gff_quant_id  (e.g. ID=gene_1)        — matches quant table feature IDs
-        merged_df.insert(
-            1,
-            gff_quant_id,
-            merged_df[gff_annot_id].astype(str).map(annot_to_quant_str),
-        )
-        n_mapped = merged_df[gff_quant_id].notna().sum()
-        log.info(
-            f"  {n_mapped}/{len(merged_df)} annotation rows successfully mapped "
-            f"to a {gff_quant_id} value"
-        )
+        # Second column: the quant ID (e.g. ID=gene_1) next to the annotation ID (e.g. proteinId=16019)
+        merged_df.insert(1, gff_quant_id, merged_df[gff_annot_id].astype(str).str.strip().map(annot_to_quant))
+        mapped = merged_df[gff_quant_id].notna()
+        log.info(f"  {int(mapped.sum())}/{len(merged_df)} annotation rows map to a {gff_quant_id} value; "
+                 "the others are dropped.")
+        merged_df = merged_df[mapped]
+        # Several annotation IDs of one gene (e.g. isoform pacids of one Parent): one row per gene
+        if merged_df[gff_quant_id].duplicated().any():
+            n_rows = len(merged_df)
+            merged_df = _aggregate_annotation_rows(merged_df.astype({gff_annot_id: str}), gff_quant_id,
+                                                   _join_split_unique)
+            merged_df = merged_df[[gff_annot_id, gff_quant_id] +
+                                  [c for c in merged_df.columns if c not in (gff_annot_id, gff_quant_id)]]
+            log.info(f"  {n_rows} annotation rows collapsed to {len(merged_df)} genes ('{gff_quant_id}').")
     else:
         log.info(
             f"gff_quant_id ('{gff_quant_id}') matches gff_annot_id ('{gff_annot_id}'); "
@@ -3952,654 +3907,401 @@ def _process_generic_annotations(
     return merged_df
 
 # =============================================================================
-# ModelSEED reactions: loading, placeholder pathways, EC/rxn lookup, pathway lookups
+# ModelSEED biochemistry: reactions, compounds, MetaCyc pathways, SEED subsystems
 # =============================================================================
+#
+# The second shared cross-omic layer (next to KEGG). Every data type lands on ModelSEED
+# reactions (rxn#####): genes/proteins through their EC numbers, metabolites through the
+# reactions their compound (InChIKey -> cpd#####) takes part in. From the reaction the layer
+# reaches MetaCyc pathways (the reactions' `pathways` field, pathway frames only) and SEED
+# subsystems (ModelSEED_Subsystems.tsv). Obsolete reactions and compounds are never used:
+# each has a live replacement that carries the same ECs and structure.
 
-def _assign_placeholder_pathways(
-    reactions_df: pd.DataFrame,
-    rxn_id_col: str = "id",
-    pathway_col: str = "pathways",
-    compound_ids_col: str = "compound_ids",
-    placeholder_source: str = "NOPATHWAY",
-) -> pd.DataFrame:
-    """Assign a unique placeholder pathway ID to reactions that have compounds but no pathway.
+MODELSEED_RAW_URL = "https://raw.githubusercontent.com/ModelSEED/ModelSEEDDatabase/dev"
+MODELSEED_SUBSYSTEMS_PATH = "Biochemistry/Pathways/ModelSEED_Subsystems.tsv"
+MODELSEED_METACYC_PATHWAYS_PATH = "Scripts/Provenance/MetaCyc/MetaCyc_pathways.tsv"
+# SEED subsystem classes that are not curated biological processes: experimental drafts and
+# gene-neighbourhood clusters ('CBSS-...'); '-' holds unclassified clusters and COG groups.
+SEED_SUBSYSTEM_EXCLUDED_CLASSES = frozenset({"Experimental Subsystems", "Clustering-based subsystems", "-"})
 
-    ModelSEED reactions with a null `pathways` but a non-empty `compound_ids` list still
-    represent a real biochemical link between a reaction (transcript, via EC -> rxn) and
-    its compounds (metabolites, via cpd IDs). To preserve that link without inventing a
-    false biological pathway name, this assigns each such reaction its own unique,
-    non-descriptive pathway ID derived from the reaction ID.
+# Annotation levels written by add_modelseed_annotations (cf. KEGG_LEVELS)
+MODELSEED_LEVELS = (
+    {"col": "modelseed_reaction", "name_col": "modelseed_reaction_name"},
+    {"col": "metacyc_pathway", "name_col": "metacyc_pathway_name"},
+    {"col": "seed_subsystem", "name_col": "seed_subsystem_name"},
+)
 
-    The placeholder is written in the same `"Source: id1;id2"` format used by real
-    ModelSEED pathway data (see `_parse_pipe_field`), e.g. `"NOPATHWAY: NOPATHWAY_rxn40535"`,
-    so it round-trips correctly through the same parsing logic as real pathway sources.
-
-    Parameters
-    ----------
-    reactions_df : pd.DataFrame
-        ModelSEED reactions table (e.g., loaded from modelseed_reactions.tsv).
-    rxn_id_col : str
-        Column containing the reaction ID (e.g. 'rxn40535').
-    pathway_col : str
-        Column containing pathway annotation; may contain null/'null'/'' for many rows.
-    compound_ids_col : str
-        Column containing a ';'-joined list of compound IDs participating in the reaction.
-    placeholder_source : str
-        Synthetic "source" name used for the placeholder pathway entries, so these rows
-        are easy to identify/filter downstream (e.g., to exclude from biological pathway
-        enrichment, or to explicitly opt in via `pathway_sources=(..., "NOPATHWAY")`).
-
-    Returns
-    -------
-    pd.DataFrame
-        Copy of `reactions_df` with `pathway_col` updated: rows that had no pathway but
-        do have compounds get a unique placeholder entry. All other rows are left
-        untouched (including rows that have neither a pathway nor compounds, which
-        remain null since there's nothing to link).
-    """
-    df = reactions_df.copy()
-
-    # Normalize literal "null"/empty strings to true NaN so .isna() catches them
-    df[pathway_col] = df[pathway_col].replace(
-        to_replace=["null", "NULL", "None", ""], value=pd.NA
-    )
-
-    has_no_pathway = df[pathway_col].isna()
-    has_compounds = (
-        df[compound_ids_col].notna()
-        & (df[compound_ids_col].astype(str).str.strip() != "")
-        & (df[compound_ids_col].astype(str).str.strip().str.lower() != "null")
-    )
-
-    needs_placeholder = has_no_pathway & has_compounds
-
-    df.loc[needs_placeholder, pathway_col] = (
-        placeholder_source + ": " + placeholder_source + "_"
-        + df.loc[needs_placeholder, rxn_id_col].astype(str)
-    )
-
-    n_assigned = int(needs_placeholder.sum())
-    if n_assigned:
-        log.info(
-            "Assigned %d unique placeholder pathway IDs (source='%s') to reactions "
-            "with compounds but no annotated pathway.",
-            n_assigned, placeholder_source,
-        )
-
-    return df
+# ModelSEED IDs of the KEGG_CURRENCY_COMPOUNDS (cofactors / currency metabolites such as
+# H2O, ATP, NAD(P)(H), CoA, CO2, phosphate). They take part in thousands of reactions, so
+# they are never linked to reactions, pathways or subsystems.
+MODELSEED_CURRENCY_COMPOUNDS = frozenset({
+    "cpd00001",  # H2O
+    "cpd00002",  # ATP
+    "cpd00003",  # NAD
+    "cpd00004",  # NADH
+    "cpd00005",  # NADPH
+    "cpd00006",  # NADP
+    "cpd00007",  # O2
+    "cpd00008",  # ADP
+    "cpd00009",  # Phosphate
+    "cpd00010",  # CoA
+    "cpd00011",  # CO2
+    "cpd00012",  # PPi
+    "cpd00013",  # NH3
+    "cpd19013",  # NH4+
+    "cpd00014",  # UDP
+    "cpd00015",  # FAD
+    "cpd00018",  # AMP
+    "cpd00025",  # H2O2
+    "cpd11609",  # Acceptor
+    "cpd11610",  # Reduced acceptor
+    "cpd00031",  # GDP
+    "cpd00038",  # GTP
+    "cpd00067",  # H+
+    "cpd11620",  # Reduced ferredoxin
+    "cpd11621",  # Oxidized ferredoxin
+    "cpd00982",  # FADH2
+})
 
 
-@lru_cache(maxsize=1)
-def _get_modelseed_reactions(cache_path: Path) -> pd.DataFrame:
-    """Load the ModelSEED reactions table, fetching and caching it if needed.
-
-    Result is memoized (per `cache_path`) since this is called from several
-    independent lookup builders (`_build_ec_to_rxn`, `_build_rxn_to_pathways`,
-    `_build_cpd_to_pathways`, `_build_ec_to_pathways`) that would otherwise
-    each re-read and re-process the same TSV from disk.
-    """
-
-    # Dev branch splits reactions across reaction_00.tsv, reaction_01.tsv, ...
-    _MODELSEED_REACTION_PART_URL = (
-        "https://raw.githubusercontent.com/ModelSEED/ModelSEEDDatabase/"
-        "dev/Biochemistry/reaction_{:02d}.tsv"
-    )
-
+def _fetch_modelseed_table(kind: str, cache_path: Path) -> pd.DataFrame:
+    """ModelSEED ``Biochemistry/<kind>_##.tsv`` parts (kind 'reaction' or 'compound'), concatenated
+    and cached at ``cache_path`` on first use."""
+    cache_path = Path(cache_path)
     if cache_path.exists():
-        log.info(f"Loading ModelSEED reactions from local cache: {cache_path}")
+        log.info(f"Loading ModelSEED {kind}s from local cache: {cache_path}")
     else:
         parts = []
         part_idx = 0
-        while True:
-            url = _MODELSEED_REACTION_PART_URL.format(part_idx)
-            resp = requests.get(url, timeout=30)
+        while True:  # the dev branch splits the table into <kind>_00.tsv, <kind>_01.tsv, ...
+            resp = requests.get(f"{MODELSEED_RAW_URL}/Biochemistry/{kind}_{part_idx:02d}.tsv", timeout=30)
             if resp.status_code == 404:  # first missing index marks the end
                 break
             resp.raise_for_status()
             parts.append(pd.read_csv(io.StringIO(resp.text), sep="\t", low_memory=False))
             part_idx += 1
-
         if not parts:
-            raise RuntimeError("No ModelSEED reaction_##.tsv files found on the dev branch.")
-
-        log.info(f"Fetched and concatenated {len(parts)} ModelSEED reaction part files")
+            raise RuntimeError(f"No ModelSEED {kind}_##.tsv files found on the dev branch.")
+        log.info(f"Fetched and concatenated {len(parts)} ModelSEED {kind} part files")
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         pd.concat(parts, ignore_index=True).to_csv(cache_path, sep="\t", index=False)
-        log.info(f"Saved ModelSEED reactions cache to {cache_path}")
+        log.info(f"Saved ModelSEED {kind}s cache to {cache_path}")
+    return pd.read_csv(cache_path, sep="\t", low_memory=False)
 
-    reactions_df = pd.read_csv(cache_path, sep="\t", low_memory=False)
-    reactions_df = _assign_placeholder_pathways(reactions_df)
 
-    return reactions_df
+def _live(df: pd.DataFrame) -> pd.DataFrame:
+    """Rows that are not obsolete (``is_obsolete`` 0 or absent)."""
+    if "is_obsolete" not in df.columns:
+        return df
+    return df[pd.to_numeric(df["is_obsolete"], errors="coerce").fillna(0).astype(int) == 0]
+
+
+@lru_cache(maxsize=4)
+def _get_modelseed_reactions(cache_path: Path) -> pd.DataFrame:
+    """Live (non-obsolete) ModelSEED reactions, fetched and cached at ``cache_path`` if needed."""
+    return _live(_fetch_modelseed_table("reaction", cache_path)).reset_index(drop=True)
+
+
+@lru_cache(maxsize=4)
+def _get_modelseed_compounds(cache_path: Path) -> pd.DataFrame:
+    """Live (non-obsolete) ModelSEED compounds, fetched and cached at ``cache_path`` if needed."""
+    return _live(_fetch_modelseed_table("compound", cache_path)).reset_index(drop=True)
+
+
+@lru_cache(maxsize=8)
+def _get_modelseed_reference(rel_path: str, cache_path: Path) -> pd.DataFrame:
+    """One ModelSEEDDatabase TSV (``rel_path`` on the dev branch), cached at ``cache_path``."""
+    cache_path = Path(cache_path)
+    if not cache_path.exists():
+        resp = requests.get(f"{MODELSEED_RAW_URL}/{rel_path}", timeout=60)
+        resp.raise_for_status()
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_path.write_text(resp.text)
+        log.info(f"Saved ModelSEED {rel_path} to {cache_path}")
+    return pd.read_csv(cache_path, sep="\t", dtype=str, keep_default_na=False)
+
+
+def _split_top_level(text: str, sep: str) -> list[str]:
+    """Split ``text`` on ``sep`` outside parentheses ('PWY-1 (a (b; c))' stays whole)."""
+    parts, depth, current = [], 0, []
+    for ch in text:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(depth - 1, 0)
+        if ch == sep and depth == 0:
+            parts.append("".join(current))
+            current = []
+        else:
+            current.append(ch)
+    parts.append("".join(current))
+    return parts
 
 
 def _parse_pipe_field(value) -> dict[str, list[str]]:
     """Parse a ModelSEED 'aliases' or 'pathways' style field.
 
-    Format: "Source1: id1;id2|Source2: id3;id4"
-    Returns {source: [ids, ...]}.
+    Format: "MetaCyc: A (name a); B (name b)|KEGG: rn00330 (name); rn00791 (name)".
+    Sources are separated by '|', the entries of one source by ';'. HTML entities in
+    names ('&alpha;') are decoded first and splits ignore separators inside parentheses,
+    so a name never breaks an entry; any ';' left inside an entry becomes ','
+    because ';' is the multi-value separator of the annotation table.
+    Returns {source: [entry, ...]}, e.g. {"KEGG": ["rn00330 (name)", ...]}.
     """
+    from html import unescape
+
     result: dict[str, list[str]] = {}
     if not isinstance(value, str) or not value.strip():
         return result
 
-    for entry in value.split(";"):
-        entry = entry.strip()
-        if not entry or ":" not in entry:
+    for block in _split_top_level(unescape(value), "|"):
+        if ":" not in block:
             continue
-        source, ids = entry.split(":", 1)
+        source, ids = block.split(":", 1)
         source = source.strip()
-        id_list = [i.strip() for i in ids.split(";") if i.strip()]
-        if id_list:
+        id_list = [i.strip().replace(";", ",") for i in _split_top_level(ids, ";") if i.strip()]
+        if source and id_list:
             result.setdefault(source, []).extend(id_list)
     return result
 
 
-def _parse_stoichiometry(stoich) -> list[str]:
-    """Extract compound IDs referenced in a ModelSEED stoichiometry string.
+def _clean_term_name(name) -> str:
+    """Display name safe for the ';'-separated annotation table (HTML tags removed)."""
+    from html import unescape
 
-    Format: "coeff:cpdid:compartment_index:compartment_id:cpd_name;coeff:cpdid:...".
-    Kept as a fallback for cases where a `compound_ids` column isn't available;
-    prefer the `compound_ids` column directly when present (see `_build_cpd_to_pathways`).
-    """
-    cpd_ids: list[str] = []
-    if not isinstance(stoich, str):
-        return cpd_ids
-    for term in stoich.split(";"):
-        parts = term.split(":")
-        if len(parts) >= 2:
-            cpd_ids.append(parts[1].strip())
-    return cpd_ids
+    if not isinstance(name, str):
+        return ""
+    return re.sub(r"<[^>]+>", "", unescape(name)).replace(";", ",").strip()
 
 
-def _build_ec_to_rxn(cache_path: Path) -> dict[str, str]:
-    """Return a mapping of EC Number to semicolon-joined ModelSEED rxn IDs.
-
-    This is the primary route for transcripts annotated with EC numbers
-    (e.g. via eggNOG-mapper, InterProScan, KOfamScan --ec, PRIAM, etc.).
-    """
+def _build_ec_to_rxn(cache_path: Path) -> dict[str, set[str]]:
+    """Complete EC number -> live ModelSEED reaction IDs."""
     df = _get_modelseed_reactions(cache_path)
-
-    if "ec_numbers" not in df.columns or "id" not in df.columns:
-        log.error(
-            "ModelSEED reactions TSV does not contain expected columns "
-            "'id' / 'ec_numbers'. Available: %s", list(df.columns)
-        )
-        return {}
-
     ec_map: dict[str, set[str]] = {}
     for rxn_id, ec_field in zip(df["id"], df["ec_numbers"]):
-        if not isinstance(ec_field, str) or not ec_field.strip():
+        if not isinstance(ec_field, str):
             continue
         for ec in ec_field.split("|"):
             ec = ec.replace("EC:", "").strip()
-            if ec:
+            if _EC_ID_RE.match(ec):
                 ec_map.setdefault(ec, set()).add(rxn_id)
+    return ec_map
 
-    return {ec: ";".join(sorted(rxns)) for ec, rxns in ec_map.items()}
+
+def ec_cell_to_modelseed_rxns(cell, delimiter: str, ec_to_rxn: dict[str, set[str]]) -> Optional[str]:
+    """';'-joined live ModelSEED reactions of one EC annotation cell (complete ECs only; the cell
+    is split on ``delimiter`` and ';;'), or None."""
+    rxns = sorted({r for ec in _parse_kegg_gene_ids(cell, delimiter, "ec") for r in ec_to_rxn.get(ec, ())})
+    return ";".join(rxns) if rxns else None
 
 
-def _build_rxn_to_pathways(cache_path: Path) -> dict[str, dict[str, set[str]]]:
-    """Return rxn_id -> {pathway_source: {pathway_ids}}.
-
-    Includes placeholder entries under source "NOPATHWAY" for reactions that
-    have compounds but no real pathway annotation (see `_assign_placeholder_pathways`).
-    """
+def _build_cpd_to_rxn(cache_path: Path) -> dict[str, set[str]]:
+    """Live ModelSEED compound -> the live reactions it takes part in (currency compounds excluded)."""
     df = _get_modelseed_reactions(cache_path)
-    if "pathways" not in df.columns or "id" not in df.columns:
-        log.error(
-            "ModelSEED reactions TSV missing 'pathways' column. Available: %s",
-            list(df.columns),
-        )
-        return {}
-
-    result: dict[str, dict[str, set[str]]] = {}
-    for rxn_id, pw_field in zip(df["id"], df["pathways"]):
-        parsed = _parse_pipe_field(pw_field)
-        if parsed:
-            result[rxn_id] = {src: set(ids) for src, ids in parsed.items()}
-    return result
-
-
-def _build_cpd_to_pathways(cache_path: Path) -> dict[str, dict[str, set[str]]]:
-    """Return cpd_id -> {pathway_source: {pathway_ids}}.
-
-    Derived by walking through every reaction a compound participates in
-    and unioning the pathway annotations of those reactions. Uses the
-    `compound_ids` column directly when available (simpler and avoids
-    stoichiometry-string parsing edge cases); falls back to parsing
-    `stoichiometry` otherwise.
-    """
-    df = _get_modelseed_reactions(cache_path)
-    if "pathways" not in df.columns:
-        log.error(
-            "ModelSEED reactions TSV missing 'pathways' column. Available: %s",
-            list(df.columns),
-        )
-        return {}
-
-    use_compound_ids_col = "compound_ids" in df.columns
-
-    if not use_compound_ids_col and "stoichiometry" not in df.columns:
-        log.error(
-            "ModelSEED reactions TSV missing both 'compound_ids' and 'stoichiometry' "
-            "columns; cannot determine compound membership. Available: %s",
-            list(df.columns),
-        )
-        return {}
-
-    cpd_pathways: dict[str, dict[str, set[str]]] = {}
-    cpd_source_col = df["compound_ids"] if use_compound_ids_col else df["stoichiometry"]
-
-    for cpd_source_val, pw_field in zip(cpd_source_col, df["pathways"]):
-        pathways = _parse_pipe_field(pw_field)
-        if not pathways:
+    out: dict[str, set[str]] = {}
+    for rxn_id, cpds in zip(df["id"], df["compound_ids"]):
+        if not isinstance(cpds, str):
             continue
-
-        if use_compound_ids_col:
-            cpd_ids = (
-                [c.strip() for c in cpd_source_val.split(";") if c.strip()]
-                if isinstance(cpd_source_val, str)
-                else []
-            )
-        else:
-            cpd_ids = _parse_stoichiometry(cpd_source_val)
-
-        for cpd_id in cpd_ids:
-            entry = cpd_pathways.setdefault(cpd_id, {})
-            for source, ids in pathways.items():
-                entry.setdefault(source, set()).update(ids)
-
-    return cpd_pathways
-
-
-# def _build_ec_to_pathways(cache_path: Path) -> dict[str, dict[str, set[str]]]:
-#     """Return ec_number -> {pathway_source: {pathway_ids}} directly.
-
-#     Shortcut that skips the intermediate rxn_id; equivalent to composing
-#     `_build_ec_to_rxn` with `_build_rxn_to_pathways`. Currently not called by
-#     `add_modelseed_pathway_column` (which goes through the rxn column instead)
-#     but kept as a documented, ready-to-use alternative entry point.
-#     """
-#     df = _get_modelseed_reactions(cache_path)
-#     if "ec_numbers" not in df.columns or "pathways" not in df.columns:
-#         log.error(
-#             "ModelSEED reactions TSV missing 'ec_numbers'/'pathways' columns. "
-#             "Available: %s", list(df.columns),
-#         )
-#         return {}
-
-#     ec_pathways: dict[str, dict[str, set[str]]] = {}
-#     for ec_field, pw_field in zip(df["ec_numbers"], df["pathways"]):
-#         if not isinstance(ec_field, str) or not ec_field.strip():
-#             continue
-#         pathways = _parse_pipe_field(pw_field)
-#         if not pathways:
-#             continue
-#         for ec in ec_field.split("|"):
-#             ec = ec.strip()
-#             if not ec:
-#                 continue
-#             entry = ec_pathways.setdefault(ec, {})
-#             for source, ids in pathways.items():
-#                 entry.setdefault(source, set()).update(ids)
-#     return ec_pathways
-
-
-# =============================================================================
-# ModelSEED compounds: loading, InChIKey lookup (exact/prefix), fuzzy name fallback
-# =============================================================================
-
-@lru_cache(maxsize=1)
-def _get_modelseed_compounds(cache_path: Path) -> pd.DataFrame:
-    """Load the ModelSEED compounds table, fetching and caching it if needed.
-
-    Result is memoized (per `cache_path`) since this is called from several
-    independent lookup builders (`_build_inchikey_to_cpd`, `_build_inchikey_prefix_to_cpd`,
-    `_build_fuzzy_name_candidates`).
-    """
-    # Dev branch splits compounds across compound_00.tsv, compound_01.tsv, ...
-    _MODELSEED_COMPOUND_PART_URL = (
-        "https://raw.githubusercontent.com/ModelSEED/ModelSEEDDatabase/"
-        "dev/Biochemistry/compound_{:02d}.tsv"
-    )
-    if cache_path.exists():
-        log.info(f"Loading ModelSEED compounds from local cache: {cache_path}")
-    else:
-        parts = []
-        part_idx = 0
-        while True:
-            url = _MODELSEED_COMPOUND_PART_URL.format(part_idx)
-            resp = requests.get(url, timeout=30)
-            if resp.status_code == 404:  # first missing index marks the end
-                break
-            resp.raise_for_status()
-            parts.append(pd.read_csv(io.StringIO(resp.text), sep="\t", low_memory=False))
-            part_idx += 1
-
-        if not parts:
-            raise RuntimeError("No ModelSEED compound_##.tsv files found on the dev branch.")
-
-        log.info(f"Fetched and concatenated {len(parts)} ModelSEED compound part files")
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-        pd.concat(parts, ignore_index=True).to_csv(cache_path, sep="\t", index=False)
-        log.info(f"Saved ModelSEED compounds cache to {cache_path}")
-
-    return pd.read_csv(cache_path, sep="\t", low_memory=False)
-
-
-def _inchikey_prefix(inchikey: str, n_chars: int = 25) -> str:
-    """Return the first two dash-separated sections of an InChIKey.
-
-    Standard InChIKey: 14-char skeleton + '-' + 10-char stereo layer + '-' + 1-char flag.
-    The first two sections together = 25 chars (14 + 1 + 10).
-    """
-    return inchikey.strip()[:n_chars]
-
-
-def _build_inchikey_to_cpd(cache_path: Path) -> dict[str, str]:
-    """Return a mapping of exact InChIKey to semicolon-joined ModelSEED CPD IDs."""
-    df = _get_modelseed_compounds(cache_path)
-
-    if "inchikey" not in df.columns or "id" not in df.columns:
-        log.error(
-            "ModelSEED compounds TSV does not contain expected columns "
-            "'id' / 'inchikey'. Available: %s", list(df.columns)
-        )
-        return {}
-
-    df = df[["id", "inchikey"]].dropna(subset=["inchikey"])
-    df = df[df["inchikey"].str.strip() != ""]
-
-    return df.groupby("inchikey")["id"].agg(lambda ids: ";".join(ids)).to_dict()
-
-
-def _build_inchikey_prefix_to_cpd(cache_path: Path) -> dict[str, str]:
-    """Return a mapping of 25-char InChIKey prefix to semicolon-joined ModelSEED CPD IDs."""
-    df = _get_modelseed_compounds(cache_path)
-
-    if "inchikey" not in df.columns or "id" not in df.columns:
-        log.error(
-            "ModelSEED compounds TSV does not contain expected columns "
-            "'id' / 'inchikey'. Available: %s", list(df.columns)
-        )
-        return {}
-
-    df = df[["id", "inchikey"]].dropna(subset=["inchikey"])
-    df = df[df["inchikey"].str.strip() != ""]
-    df = df.assign(_prefix=df["inchikey"].map(_inchikey_prefix))
-
-    return (
-        df.groupby("_prefix")["id"]
-        .agg(lambda ids: ";".join(sorted(set(ids))))
-        .to_dict()
-    )
-
-
-def _build_fuzzy_name_candidates(cache_path: Path) -> tuple[list[str], list[str]]:
-    """Return parallel lists of (name+aliases text, cpd id) for fuzzy matching."""
-    df = _get_modelseed_compounds(cache_path)
-
-    if "name" not in df.columns or "id" not in df.columns:
-        log.error(
-            "ModelSEED compounds TSV does not contain expected columns "
-            "'id' / 'name'. Available: %s", list(df.columns)
-        )
-        return [], []
-
-    df = df[["id", "name", "aliases"]].dropna(subset=["name"])
-    combined_text = df["name"].fillna("") + " " + df.get("aliases", pd.Series("", index=df.index)).fillna("")
-
-    return combined_text.tolist(), df["id"].tolist()
-
-
-def match_inchikey(
-    inchikey: str,
-    exact_lookup: dict[str, str],
-    prefix_lookup: dict[str, str],
-) -> str | None:
-    """Try exact InChIKey match, then fall back to 25-char prefix match."""
-    inchikey = inchikey.strip()
-    hit = exact_lookup.get(inchikey)
-    if hit:
-        return hit
-    return prefix_lookup.get(_inchikey_prefix(inchikey))
-
-def match_name_fuzzy(
-    name: str,
-    fuzzy_texts: list[str],
-    fuzzy_cpds: list[str],
-    score_cutoff: float = 90.0,
-) -> str | None:
-    """Fuzzy substring match of `name` against ModelSEED name/aliases text.
-
-    Logs a warning whenever this fallback actually assigns a cpd.
-    """
-    if not name or pd.isna(name) or not fuzzy_texts:
-        return None
-
-    result = process.extractOne(
-        name,
-        fuzzy_texts,
-        scorer=fuzz.partial_ratio,
-        score_cutoff=score_cutoff,
-    )
-    if result is None:
-        return None
-
-    matched_text, score, idx = result
-    cpd_id = fuzzy_cpds[idx]
-    #log.warning(
-    #    "Fuzzy name match used: '%s' ~ ModelSEED '%s' (cpd=%s, score=%.1f)",
-    #    name, matched_text, cpd_id, score,
-    #)
-    return cpd_id
-
-def resolve_modelseed_ids(
-    inchikey_str,
-    compound_name_str,
-    exact_lookup: dict[str, str],
-    prefix_lookup: dict[str, str],
-    fuzzy_texts: list[str],
-    fuzzy_cpds: list[str],
-    key_sep: str = ";;",
-    name_sep: str = ";;",
-    val_sep: str = ";",
-    fuzzy_score_cutoff: float = 85.0,
-):
-    """Resolve one annotation_df row to a set of unique ModelSEED cpd IDs.
-
-    Tries, in order:
-      1. Exact InChIKey match (for each key in a multi-key string)
-      2. 25-char InChIKey prefix match (structure + stereo layer only)
-      3. Fuzzy substring match of Compound_Name against name/aliases (fallback only)
-    """
-    cpds: set[str] = set()
-
-    if not pd.isna(inchikey_str):
-        for key in str(inchikey_str).split(key_sep):
-            key = key.strip()
-            if not key:
-                continue
-            hit = match_inchikey(key, exact_lookup, prefix_lookup)
-            if hit:
-                cpds.update(hit.split(val_sep))
-
-    if not cpds and not pd.isna(compound_name_str):
-        for name in str(compound_name_str).split(name_sep):
-            name = name.strip()
-            if not name:
-                continue
-            fuzzy_hit = match_name_fuzzy(name, fuzzy_texts, fuzzy_cpds, fuzzy_score_cutoff)
-            if fuzzy_hit:
-                cpds.update(fuzzy_hit.split(val_sep))
-
-    return val_sep.join(sorted(cpds)) if cpds else pd.NA
-
-
-# =============================================================================
-# Generic multi-value lookup merge helper (replaces the old `_merge_modelseed_ids`)
-# =============================================================================
-
-def _merge_multivalue_lookup(
-    series: pd.Series,
-    lookup: dict[str, str],
-    key_sep: str = ";;",
-    val_sep: str = ";",
-) -> pd.Series:
-    """Vectorized resolution of a (possibly multi-value) column via a str->str lookup dict.
-
-    Splits each cell on `key_sep`, looks up each individual key, splits each hit's
-    `val_sep`-joined value, and re-aggregates unique results per original row.
-    Used for both InChIKey -> cpd and EC number -> rxn resolution wherever an
-    exact/prefix-only lookup (no fuzzy fallback needed) is sufficient.
-
-    Rows where every key misses the lookup are returned as NaN.
-    """
-    exploded = series.str.split(key_sep).explode().str.replace("EC:", "").str.strip()
-    mapped = exploded.map(lookup).str.split(val_sep).explode()
-    result = mapped.dropna().groupby(level=0).agg(lambda s: val_sep.join(sorted(set(s))))
-    return result.reindex(series.index)
-
-
-# =============================================================================
-# Unified pathway column for integrated transcript + metabolite features
-# =============================================================================
-
-def add_modelseed_pathway_column(
-    df: pd.DataFrame,
-    cache_path: Path,
-    pathway_sources: tuple[str, ...] = ("KEGG", "MetaCyc", "PlantCyc", "NOPATHWAY"),
-    ec_cols: Optional[List[str]] = None,
-    inchikey_col: Optional[str] = None,
-    out_col: str = "modelseed_pathway",
-    sep: str = ";",
-    missing_token: str = "Unassigned",
-) -> pd.DataFrame:
-    """Add a `modelseed_pathway` column that unifies transcripts and metabolites
-    onto the shared ModelSEED pathway namespace.
-
-    Transcript rows are resolved via their modelseed_rxn column (derived from EC
-    numbers during annotation table generation), metabolite rows via their
-    modelseed_id column (derived from InChIKey). Both lookups draw from the same
-    `pathway_sources`, so a transcript and a metabolite that land in the same
-    pathway get an identical value in `out_col` -- that shared string is your
-    cross-data-type join key.
-
-    Reactions with compounds but no real pathway get a unique placeholder
-    pathway under source "NOPATHWAY" (see `_assign_placeholder_pathways`).
-    Include "NOPATHWAY" in `pathway_sources` (the default) to preserve these
-    transcript<->metabolite links even when no biological pathway is known;
-    exclude it if you only want real, named pathways.
-
-    Parameters
-    ----------
-    pathway_sources:
-        Pathway annotation source(s) from the ModelSEED reactions `pathways`
-        field to pull from, e.g. "KEGG", "MetaCyc", "PlantCyc", "NOPATHWAY".
-        Multiple sources are unioned per row.
-    ec_cols:
-        Explicit list of prefixed column names containing modelseed_rxn IDs
-        (e.g. ["tx_modelseed_rxn", "px_modelseed_rxn"]). These are the columns
-        written by generate_tx_annotation_table. If None or empty, the rxn
-        lookup is skipped.
-    inchikey_col:
-        Explicit prefixed column name containing the MX modelseed_id
-        (e.g. "mx_modelseed_id"). If None, the cpd lookup is skipped.
-    sep:
-        Delimiter for multi-valued IDs in rxn/cpd columns, and also used
-        to join multiple resolved pathway IDs in `out_col`.
-    missing_token:
-        Sentinel string used in this table for "no annotation" (both empty
-        cells and the literal "Unassigned").
-    """
-    rxn_to_pathways = _build_rxn_to_pathways(cache_path)
-    cpd_to_pathways = _build_cpd_to_pathways(cache_path)
-
-    # Resolve rxn columns: the annotation table writes 'modelseed_rxn' per dataset,
-    # which after joining becomes e.g. 'tx_modelseed_rxn'. Accept any column whose
-    # name ends with '_modelseed_rxn' that is also present in df.
-    if ec_cols:
-        # ec_cols are the EC/KO source columns; the rxn column is derived from them
-        # and stored as <dataset>_modelseed_rxn during generate_tx_annotation_table
-        rxn_cols = [
-            c for c in df.columns
-            if c.endswith("_modelseed_rxn") or c == "modelseed_rxn"
-        ]
-        if rxn_cols:
-            log.info(f"Using reaction column(s) for modelseed pathway assignment: {rxn_cols}")
-        else:
-            log.info("No modelseed_rxn columns found in annotation table; skipping rxn pathway lookup.")
-    else:
-        rxn_cols = []
-        log.info("No EC columns configured; skipping modelseed rxn pathway lookup.")
-
-    # Resolve cpd column: the annotation table writes 'modelseed_id' per MX dataset,
-    # which after joining becomes e.g. 'mx_modelseed_id'.
-    if inchikey_col:
-        # inchikey_col is the InChIKey source; the cpd column is 'mx_modelseed_id'
-        cpd_col_candidates = [
-            c for c in df.columns
-            if c.endswith("_modelseed_id") or c == "modelseed_id"
-        ]
-        if cpd_col_candidates:
-            cpd_col = cpd_col_candidates[0]
-            log.info(f"Using compound column '{cpd_col}' for modelseed pathway assignment.")
-        else:
-            cpd_col = None
-            log.info("No modelseed_id column found in annotation table; skipping cpd pathway lookup.")
-    else:
-        cpd_col = None
-        log.info("No InChIKey column configured; skipping modelseed cpd pathway lookup.")
-
-    def _is_missing(val: object) -> bool:
-        return (
-            val is None
-            or (isinstance(val, float) and pd.isna(val))
-            or not isinstance(val, str)
-            or val.strip() in ("", missing_token)
-        )
-
-    def _resolve(raw_ids: object, lookup: dict[str, dict[str, set[str]]]) -> set[str]:
-        pathways: set[str] = set()
-        if _is_missing(raw_ids):
-            return pathways
-        for _id in raw_ids.split(sep):
-            _id = _id.strip()
-            if not _id or _id == missing_token:
-                continue
-            entry = lookup.get(_id, {})
-            for source in pathway_sources:
-                pathways.update(entry.get(source, set()))
-        return pathways
-
-    def _row_pathway(row: pd.Series) -> str:
-        pathways: set[str] = set()
-        for col in rxn_cols:
-            pathways |= _resolve(row[col], rxn_to_pathways)
-        if cpd_col is not None:
-            pathways |= _resolve(row[cpd_col], cpd_to_pathways)
-        return sep.join(sorted(pathways)) if pathways else missing_token
-
-    out = df.copy()
-    out[out_col] = out.apply(_row_pathway, axis=1)
-
-    n_mapped = (out[out_col] != missing_token).sum()
-
-    n_tx_mapped = (
-        (~out[rxn_cols].apply(lambda s: s.apply(_is_missing)).all(axis=1) & (out[out_col] != missing_token)).sum()
-        if rxn_cols else 0
-    )
-    n_mx_mapped = (
-        (~out[cpd_col].apply(_is_missing) & (out[out_col] != missing_token)).sum()
-        if cpd_col is not None else 0
-    )
-    log.info(
-        f"Assigned {out_col} for {n_mapped}/{len(out)} rows "
-        f"(transcripts: {n_tx_mapped}, metabolites: {n_mx_mapped}; "
-        f"sources={pathway_sources})"
-    )
+        for c in cpds.split(";"):
+            c = c.strip()
+            if c and c not in MODELSEED_CURRENCY_COMPOUNDS:
+                out.setdefault(c, set()).add(rxn_id)
     return out
+
+
+def _metacyc_pathway_names(cache_dir: Path) -> dict[str, str]:
+    """MetaCyc pathway frame ID -> name. Class frames (the ``parent`` of another row, e.g.
+    'Degradation', 'GLYCOLYSIS-VARIANTS') are not pathways and are left out."""
+    tab = _get_modelseed_reference(MODELSEED_METACYC_PATHWAYS_PATH, Path(cache_dir) / "metacyc_pathways.tsv")
+    classes = {p for v in tab["parent"] for p in str(v).split("|") if p}
+    return {i: _clean_term_name(n) for i, n in zip(tab["id"], tab["name"]) if i and i not in classes}
+
+
+def _build_rxn_to_metacyc(cache_path: Path, pathway_names: dict[str, str]) -> dict[str, set[str]]:
+    """Live reaction -> MetaCyc pathway frames from its ``pathways`` field (classes and the KEGG
+    maps, which duplicate kegg_pathway, are dropped)."""
+    df = _get_modelseed_reactions(cache_path)
+    out: dict[str, set[str]] = {}
+    for rxn_id, field in zip(df["id"], df["pathways"]):
+        ids = {e.split(" (", 1)[0].strip() for e in _parse_pipe_field(field).get("MetaCyc", [])}
+        ids &= pathway_names.keys()
+        if ids:
+            out[rxn_id] = ids
+    return out
+
+
+def _seed_subsystems(cache_dir: Path) -> tuple[dict[str, set[str]], dict[str, str]]:
+    """(reaction -> SEED subsystems, subsystem -> display name) from ModelSEED_Subsystems.tsv,
+    without ``SEED_SUBSYSTEM_EXCLUDED_CLASSES``. Display name: 'Name (Class > Sub-class)'."""
+    tab = _get_modelseed_reference(MODELSEED_SUBSYSTEMS_PATH, Path(cache_dir) / "seed_subsystems.tsv")
+    tab = tab[~tab["Class"].str.strip().isin(SEED_SUBSYSTEM_EXCLUDED_CLASSES)]
+    rxn_to_sub: dict[str, set[str]] = {}
+    names: dict[str, str] = {}
+    for cls, sub, name, rxn in zip(tab["Class"], tab["Sub-class"], tab["Name"], tab["Reaction"]):
+        sid = name.strip().replace(";", ",")
+        if not sid or not rxn.strip():
+            continue
+        rxn_to_sub.setdefault(rxn.strip(), set()).add(sid)
+        path = " > ".join(p.strip() for p in (cls, sub) if p.strip() and p.strip() != "-")
+        names.setdefault(sid, _clean_term_name(f"{sid.replace('_', ' ')} ({path})" if path else sid.replace("_", " ")))
+    return rxn_to_sub, names
+
+
+# -----------------------------------------------------------------------------
+# Compound resolution: best library hit InChIKey -> ModelSEED cpd and KEGG compound IDs
+# -----------------------------------------------------------------------------
+
+_FULL_INCHIKEY_RE = re.compile(r"^[A-Z]{14}-[A-Z]{10}-[A-Z]$")
+# Match tiers, strictest first: full key; first 25 characters (same skeleton and stereo layer,
+# other protonation); first 14 characters (planar skeleton, any stereoisomer: MS/MS does not
+# resolve stereochemistry, so every stereoisomer of the skeleton is a valid candidate).
+COMPOUND_MATCH_TIERS = (("exact", 27), ("protonation", 25), ("planar", 14))
+
+
+@dataclass
+class CompoundIndex:
+    """InChIKey prefixes (27/25/14 characters) -> live ModelSEED cpd IDs, for all compounds and
+    for the compounds with a KEGG alias, plus cpd -> KEGG compound IDs."""
+    cpd: Dict[int, Dict[str, set]]
+    kegg_cpd: Dict[int, Dict[str, set]]
+    cpd_to_kegg: Dict[str, set]
+
+
+@lru_cache(maxsize=4)
+def build_compound_index(cache_path: Path) -> CompoundIndex:
+    df = _get_modelseed_compounds(Path(cache_path))
+    df = df[["id", "inchikey", "aliases"]].dropna(subset=["inchikey"])
+    cpd: Dict[int, Dict[str, set]] = {n: {} for _, n in COMPOUND_MATCH_TIERS}
+    kegg_cpd: Dict[int, Dict[str, set]] = {n: {} for _, n in COMPOUND_MATCH_TIERS}
+    cpd_to_kegg: Dict[str, set] = {}
+    for cid, key, aliases in zip(df["id"], df["inchikey"].astype(str).str.strip().str.upper(), df["aliases"]):
+        if not _FULL_INCHIKEY_RE.match(key):
+            continue
+        kegg = {k.strip() for k in _parse_pipe_field(aliases).get("KEGG", []) if re.fullmatch(r"C\d{5}", k.strip())}
+        if kegg:
+            cpd_to_kegg[cid] = kegg
+        for _, n in COMPOUND_MATCH_TIERS:
+            cpd[n].setdefault(key[:n], set()).add(cid)
+            if kegg:
+                kegg_cpd[n].setdefault(key[:n], set()).add(cid)
+    return CompoundIndex(cpd, kegg_cpd, cpd_to_kegg)
+
+
+def _tiered(lookup: Dict[int, Dict[str, set]], inchikey: str, planar: str) -> Tuple[set, Optional[str]]:
+    for tier, n in COMPOUND_MATCH_TIERS:
+        if n == 14:
+            key = planar
+        else:
+            key = inchikey[:n] if _FULL_INCHIKEY_RE.match(inchikey) else ""
+        hit = lookup[n].get(key) if key else None
+        if hit:
+            return set(hit), tier
+    return set(), None
+
+
+def resolve_compound(inchikey, planar_key, index: CompoundIndex) -> dict:
+    """ModelSEED cpd and KEGG compound IDs of one structure, each from the strictest tier that
+    matches (``COMPOUND_MATCH_TIERS``). ``inchikey`` is the full key (may be missing),
+    ``planar_key`` its first block. Returns ``modelseed_id``, ``modelseed_match``,
+    ``kegg_compound``, ``kegg_match`` (';'-joined IDs and tier names; None when unmatched)."""
+    full = str(inchikey).strip().upper() if isinstance(inchikey, str) else ""
+    planar = str(planar_key).strip().upper() if isinstance(planar_key, str) else ""
+    if not re.fullmatch(r"[A-Z]{14}", planar):
+        planar = full[:14] if _FULL_INCHIKEY_RE.match(full) else ""
+    cpds, cpd_tier = _tiered(index.cpd, full, planar)
+    kegg_cpds, kegg_tier = _tiered(index.kegg_cpd, full, planar)
+    kegg = sorted({k for c in kegg_cpds for k in index.cpd_to_kegg.get(c, ())})
+    return {"modelseed_id": ";".join(sorted(cpds)) or None, "modelseed_match": cpd_tier,
+            "kegg_compound": ";".join(kegg) or None, "kegg_match": kegg_tier if kegg else None}
+
+
+# =============================================================================
+# Shared ModelSEED layer for integrated transcript + metabolite features
+# =============================================================================
+
+def _ids_in(cell, sep: str = ";") -> List[str]:
+    if not isinstance(cell, str):
+        return []
+    return [t.strip() for t in cell.split(sep) if t.strip() and t.strip() != "Unassigned"]
+
+
+def modelseed_term_lookups(cache_dir: Union[str, Path]) -> dict:
+    """Everything ``add_modelseed_annotations`` and the genome-support filter need, built once:
+    cpd -> reactions, reaction -> MetaCyc pathways / SEED subsystems, and the names of each level."""
+    cache_dir = Path(cache_dir)
+    rxn_path = cache_dir / "modelseed_reactions.tsv"
+    reactions = _get_modelseed_reactions(rxn_path)
+    pathway_names = _metacyc_pathway_names(cache_dir)
+    rxn_to_sub, sub_names = _seed_subsystems(cache_dir)
+    return {
+        "cpd_to_rxn": _build_cpd_to_rxn(rxn_path),
+        "metacyc_pathway": _build_rxn_to_metacyc(rxn_path, pathway_names),
+        "seed_subsystem": rxn_to_sub,
+        "names": {
+            "modelseed_reaction": {i: _clean_term_name(n) for i, n in zip(reactions["id"], reactions["name"])},
+            "metacyc_pathway": pathway_names,
+            "seed_subsystem": sub_names,
+        },
+    }
+
+
+def modelseed_terms(rxns: set, lookups: dict) -> Dict[str, set]:
+    """{level column: term IDs} reached from a set of ModelSEED reactions."""
+    return {
+        "modelseed_reaction": set(rxns),
+        "metacyc_pathway": {p for r in rxns for p in lookups["metacyc_pathway"].get(r, ())},
+        "seed_subsystem": {s for r in rxns for s in lookups["seed_subsystem"].get(r, ())},
+    }
+
+
+def add_modelseed_annotations(
+    df: pd.DataFrame,
+    cache_dir: Union[str, Path],
+    rxn_cols: Optional[List[str]] = None,
+    cpd_cols: Optional[List[str]] = None,
+    lookups: Optional[dict] = None,
+    sep: str = ";",
+) -> pd.DataFrame:
+    """Add the three ModelSEED levels (``MODELSEED_LEVELS``) shared by every data type.
+
+    Genes/proteins reach reactions through ``rxn_cols`` (``<ds>_modelseed_rxn``, from their EC
+    numbers); metabolites through ``cpd_cols`` (``<ds>_modelseed_id``, the best library hit's
+    compound) and every live reaction the compound takes part in (currency compounds excluded).
+    Each reaction then gives its MetaCyc pathways and SEED subsystems. ID and name columns are
+    aligned by position; rows with nothing linked are None.
+    """
+    df = df.copy()
+    rxn_cols = [c for c in (rxn_cols or []) if c in df.columns]
+    cpd_cols = [c for c in (cpd_cols or []) if c in df.columns]
+    if not (rxn_cols or cpd_cols):
+        log.warning("ModelSEED annotation: no modelseed_rxn or modelseed_id columns; skipping.")
+        return df
+    lookups = lookups or modelseed_term_lookups(cache_dir)
+
+    def _rxns(row) -> set:
+        out = {r for c in rxn_cols for r in _ids_in(row[c], sep)}
+        out |= {r for c in cpd_cols for cpd in _ids_in(row[c], sep) for r in lookups["cpd_to_rxn"].get(cpd, ())}
+        return out
+
+    terms = [modelseed_terms(_rxns(row), lookups) for _, row in df[rxn_cols + cpd_cols].iterrows()]
+    prefixes = df.index.to_series().astype(str).str.split("_", n=1).str[0]
+    for level in MODELSEED_LEVELS:
+        col, name_col = level["col"], level["name_col"]
+        names = lookups["names"][col]
+        ids = [sorted(t[col]) for t in terms]
+        df[col] = [sep.join(i) if i else None for i in ids]
+        df[name_col] = [sep.join(names.get(x, "") for x in i) if i else None for i in ids]
+        counts = df[col].notna().groupby(prefixes).sum().to_dict()
+        n_terms = len({x for i in ids for x in i})
+        log.info(f"ModelSEED annotation: {col}: {n_terms} distinct terms; features annotated by dataset: {counts}")
+    return df
+
+
+def modelseed_genome_support(genome_df: pd.DataFrame, rxn_cols: List[str], lookups: dict) -> Dict[str, set]:
+    """{level column: term IDs} reached by at least one gene/protein of the full tx/px annotation
+    tables (``rxn_cols``: their ``<ds>_modelseed_rxn`` columns)."""
+    rxns = {r for c in rxn_cols if c in genome_df.columns for cell in genome_df[c] for r in _ids_in(cell)}
+    return modelseed_terms(rxns, lookups)
 
 
 # =============================================================================
@@ -4662,6 +4364,406 @@ def _validate_annotation_metabolite_ids(annotation_df: pd.DataFrame, raw_data: p
 # Annotation table generators
 # =============================================================================
 
+# GNPS library-hit quality filter (datasets.mx.library_filter in data_processing.yml).
+# MQScore is the modified-cosine spectral similarity, SharedPeaks the number of matched
+# fragment peaks; 0.7 / 6 are the GNPS molecular-networking library-search defaults.
+# enabled: false keeps every hit; a None threshold is not applied.
+MX_LIBRARY_FILTER_DEFAULTS = {"enabled": True, "min_cosine": 0.7, "min_shared_peaks": 6}
+_PLANAR_INCHIKEY_RE = r"[A-Z]{14}"
+# Output column -> library-results column pooled per feature (InChiKey uses inchikey_col)
+_MX_POOLED_COLUMNS = (
+    "molecular_formula", "Compound_Name", "Smiles", "INCHI", "InChiKey", "superclass", "class",
+    "subclass", "npclassifier_superclass", "npclassifier_class", "npclassifier_pathway", "library_usi",
+)
+
+
+def library_filter_settings(library_filter: Optional[dict]) -> dict:
+    """``datasets.mx.library_filter`` merged with ``MX_LIBRARY_FILTER_DEFAULTS`` and checked."""
+    settings = {**MX_LIBRARY_FILTER_DEFAULTS, **(library_filter or {})}
+    unknown = sorted(set(settings) - set(MX_LIBRARY_FILTER_DEFAULTS))
+    if unknown:
+        raise ValueError(f"Unknown key(s) {unknown} in datasets.mx.library_filter; "
+                         f"allowed: {sorted(MX_LIBRARY_FILTER_DEFAULTS)}.")
+    if not isinstance(settings["enabled"], bool):
+        raise ValueError("datasets.mx.library_filter.enabled must be true or false, "
+                         f"not {settings['enabled']!r}.")
+    for key in ("min_cosine", "min_shared_peaks"):
+        value = settings[key]
+        if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))):
+            raise ValueError(f"datasets.mx.library_filter.{key} must be a number or null, not {value!r}.")
+    return settings
+
+
+def describe_library_filter(settings: dict) -> str:
+    """Human-readable summary of the library filter settings, for logs."""
+    if not settings["enabled"]:
+        return "disabled: every library hit is used"
+    checks = [f"{col} >= {settings[key]}" for col, key in (("MQScore", "min_cosine"), ("SharedPeaks", "min_shared_peaks"))
+              if settings[key] is not None]
+    return ", ".join(checks) if checks else "no thresholds set: every library hit is used"
+
+
+def filter_library_hits(
+    hits: pd.DataFrame,
+    min_cosine: Optional[float] = MX_LIBRARY_FILTER_DEFAULTS["min_cosine"],
+    min_shared_peaks: Optional[int] = MX_LIBRARY_FILTER_DEFAULTS["min_shared_peaks"],
+) -> pd.DataFrame:
+    """Keep GNPS library hits with ``MQScore >= min_cosine`` and ``SharedPeaks >= min_shared_peaks``.
+    A threshold of None is not applied."""
+    thresholds = {col: t for col, t in (("MQScore", min_cosine), ("SharedPeaks", min_shared_peaks)) if t is not None}
+    missing = [c for c in thresholds if c not in hits.columns]
+    if missing:
+        raise ValueError(
+            f"Library-results file is missing column(s) {missing} needed for "
+            "datasets.mx.library_filter (GNPS/GNPS2 library-results files contain both)."
+        )
+    keep = pd.Series(True, index=hits.index)
+    for col, threshold in thresholds.items():
+        keep &= pd.to_numeric(hits[col], errors="coerce") >= threshold
+    return hits[keep]
+
+
+def _library_hit_compound_keys(hits: pd.DataFrame, inchikey_col: str) -> pd.Series:
+    """Planar InChIKey (first 14-character block) of every hit; '' when the hit has no structure.
+
+    Uses ``InChIKey-Planar`` when the column is present and valid for the hit, else the
+    first 14 characters of the hit's InChIKey.
+    """
+    full = hits[inchikey_col].astype("string").str.strip().str.upper().str[:14]
+    if "InChIKey-Planar" in hits.columns:
+        planar = hits["InChIKey-Planar"].astype("string").str.strip().str.upper()
+        key = planar.where(planar.str.fullmatch(_PLANAR_INCHIKEY_RE).fillna(False), full)
+    else:
+        key = full
+    return key.where(key.str.fullmatch(_PLANAR_INCHIKEY_RE).fillna(False), "").astype(str)
+
+
+# How a feature's library identification is placed in KEGG and ModelSEED
+# (datasets.mx.compound_matching in data_processing.yml). When the best structure-bearing hit's
+# structure is in neither database, the highest-ranked hit whose MQScore is within
+# fallback_margin of it and whose structure is in one of them is used instead (0: best hit only).
+MX_COMPOUND_MATCHING_DEFAULTS = {"fallback_margin": 0.1}
+# Per-feature columns written by choose_compound_hits
+COMPOUND_HIT_COLUMNS = ("compound_key", "compound_hit", "compound_hit_rank", "library_score",
+                        "modelseed_id", "modelseed_match", "kegg_compound", "kegg_match")
+
+
+def compound_matching_settings(compound_matching: Optional[dict]) -> dict:
+    """``datasets.mx.compound_matching`` merged with ``MX_COMPOUND_MATCHING_DEFAULTS`` and checked
+    (a null margin means 0: best hit only)."""
+    settings = {**MX_COMPOUND_MATCHING_DEFAULTS, **(compound_matching or {})}
+    unknown = sorted(set(settings) - set(MX_COMPOUND_MATCHING_DEFAULTS))
+    if unknown:
+        raise ValueError(f"Unknown key(s) {unknown} in datasets.mx.compound_matching; "
+                         f"allowed: {sorted(MX_COMPOUND_MATCHING_DEFAULTS)}.")
+    margin = settings["fallback_margin"]
+    if margin is None:
+        margin = 0.0
+    if isinstance(margin, bool) or not isinstance(margin, (int, float)) or not 0 <= margin < 1:
+        raise ValueError("datasets.mx.compound_matching.fallback_margin must be a number in [0, 1) or null, "
+                         f"not {settings['fallback_margin']!r}.")
+    settings["fallback_margin"] = float(margin)
+    return settings
+
+
+def choose_compound_hits(
+    hits: pd.DataFrame,
+    inchikey_col: str,
+    index: CompoundIndex,
+    fallback_margin: float = MX_COMPOUND_MATCHING_DEFAULTS["fallback_margin"],
+    id_col: str = "metabolite_id",
+) -> pd.DataFrame:
+    """
+    Per feature, the one library hit that identifies its compound, and that compound's
+    ModelSEED and KEGG IDs (``resolve_compound``).
+
+    Structure-bearing hits are ranked by MQScore (ties: more shared peaks). The best one is
+    used unless its structure is in neither database; then the highest-ranked hit within
+    ``fallback_margin`` MQScore of it whose structure is in one of them is used (a near-tie,
+    e.g. a tautomer or another name of the same compound that the library drew differently).
+    The chosen hit defines all of: ``compound_key`` (its planar InChIKey), ``compound_hit``
+    (its name), ``compound_hit_rank`` (1 = the best hit's compound; ranks count distinct planar
+    keys, since libraries list one compound several times), ``modelseed_id`` / ``modelseed_match``
+    and ``kegg_compound`` / ``kegg_match``. ``library_score`` is the feature's highest MQScore.
+
+    Features measured more than once (adducts, in-source fragments, several chromatographies)
+    share a ``compound_key``, so each compound can be counted once.
+    """
+    cols = list(COMPOUND_HIT_COLUMNS)
+    if hits.empty:
+        return pd.DataFrame(columns=cols)
+    h = hits.assign(
+        _score=pd.to_numeric(hits["MQScore"], errors="coerce"),
+        _shared=pd.to_numeric(hits["SharedPeaks"], errors="coerce") if "SharedPeaks" in hits.columns else np.nan,
+        _key=_library_hit_compound_keys(hits, inchikey_col),
+        _full=hits[inchikey_col].astype("string").str.strip().str.upper().fillna(""),
+        _name=hits["Compound_Name"].astype("string").fillna("") if "Compound_Name" in hits.columns else "",
+    )
+    out = pd.DataFrame({"library_score": h.groupby(id_col)["_score"].max()}, columns=cols)
+    keyed = h[h["_key"] != ""].sort_values([id_col, "_score", "_shared"], ascending=[True, False, False])
+    chosen = {}
+    for fid, g in keyed.groupby(id_col, sort=False):
+        top = g["_score"].iloc[0]
+        pick, seen = None, []
+        for key, full, name, score in zip(g["_key"], g["_full"], g["_name"], g["_score"]):
+            if seen and not score >= top - fallback_margin - 1e-9:   # ranked: nothing further is in range
+                break
+            if key not in seen:          # rank = distinct candidate compounds (libraries repeat entries)
+                seen.append(key)
+            rank = seen.index(key) + 1
+            res = resolve_compound(full if _FULL_INCHIKEY_RE.match(full) else "", key, index)
+            if pick is None:
+                pick = (rank, key, name, res)
+            if res["modelseed_id"] or res["kegg_compound"]:
+                pick = (rank, key, name, res)
+                break
+        rank, key, name, res = pick
+        chosen[fid] = {"compound_key": key, "compound_hit": name or None, "compound_hit_rank": rank, **res}
+    if chosen:
+        picked = pd.DataFrame.from_dict(chosen, orient="index")
+        for col in cols:
+            if col != "library_score":
+                out[col] = picked[col].reindex(out.index)
+    out["compound_key"] = out["compound_key"].fillna("").astype(str)
+    out["compound_hit_rank"] = pd.to_numeric(out["compound_hit_rank"], errors="coerce")
+    text = [c for c in cols if c not in ("compound_key", "compound_hit_rank", "library_score")]
+    out[text] = out[text].astype(object).where(out[text].notna(), None)
+    return out[cols]
+
+
+def _concat_unique_values(series: pd.Series) -> Optional[str]:
+    """Concatenate unique non-missing values with ';;'."""
+    unique_vals = sorted({
+        str(val).strip() for val in series.dropna()
+        if str(val).strip().lower() not in ("nan", "none", "", "n/a")
+    })
+    return ";;".join(unique_vals) if unique_vals else None
+
+
+# Everything Bagel feature library search column -> GNPS2 FBMN library-results column, so both
+# methods' hits are filtered, matched and pooled by the same code. Compound_Name is
+# PREFERRED_NAME, else NAME (which carries the adduct, e.g. "PI 34:2 [M-H]-").
+_EVERYTHING_BAGEL_LIBRARY_COLUMNS = {
+    "query_scan": "#Scan#",
+    "cosine": "MQScore",
+    "matched_peaks": "SharedPeaks",
+    "INCHIAUX": "InChIKey",
+    "INCHI": "INCHI",
+    "SMILES": "Smiles",
+    "FORMULA": "molecular_formula",
+    "CHEMONT_SUPERCLASS": "superclass",
+    "CHEMONT_CLASS": "class",
+    "CHEMONT_SUBCLASS": "subclass",
+    "NPCLASSIFIER_SUPERCLASS": "npclassifier_superclass",
+    "NPCLASSIFIER_CLASS": "npclassifier_class",
+    "NPCLASSIFIER_PATHWAY": "npclassifier_pathway",
+    "USI": "library_usi",
+}
+_EVERYTHING_BAGEL_REQUIRED_LIBRARY_COLUMNS = ("query_scan", "cosine", "matched_peaks", "INCHIAUX", "NAME")
+
+
+def _read_everything_bagel_library(path: str) -> pd.DataFrame:
+    """Everything Bagel ``merged_feature_library_search_results.tsv`` in GNPS2 FBMN library-results columns."""
+    hits = pd.read_csv(path, sep="\t", low_memory=False)
+    missing = [c for c in _EVERYTHING_BAGEL_REQUIRED_LIBRARY_COLUMNS if c not in hits.columns]
+    if missing:
+        raise ValueError(f"Everything Bagel library results {path} are missing column(s) {missing}.")
+    hits = hits.replace({"N/A": np.nan, "": np.nan})
+    out = pd.DataFrame(
+        {dst: hits[src] if src in hits.columns else np.nan for src, dst in _EVERYTHING_BAGEL_LIBRARY_COLUMNS.items()},
+        index=hits.index,
+    )
+    preferred = hits["PREFERRED_NAME"] if "PREFERRED_NAME" in hits.columns else pd.Series(np.nan, index=hits.index)
+    preferred = preferred.astype("string").str.strip().replace("", pd.NA)
+    out["Compound_Name"] = preferred.fillna(hits["NAME"].astype("string")).astype(object)
+    scans = pd.to_numeric(out["#Scan#"], errors="coerce")
+    if scans.isna().any():
+        raise ValueError(f"Everything Bagel library results {path} have non-numeric query_scan values.")
+    out["#Scan#"] = scans.astype("int64")
+    return out
+
+
+def _mx_library_files(dataset_raw_dir: str, chrom: str, polarities: list[str], method: str) -> list[tuple[str, str]]:
+    """``(path, polarity code)`` of the library-search results of one chromatography."""
+    if method == "everything_bagel":
+        found = []
+        for polarity_code in polarities:
+            pol_dir = _mx_polarity_dir(dataset_raw_dir, chrom, polarity_code)
+            path = _everything_bagel_file(pol_dir, EVERYTHING_BAGEL_LIBRARY_FILE)
+            if path is not None:
+                found.append((str(path), polarity_code))
+            elif pol_dir is not None:
+                log.warning(f"No {EVERYTHING_BAGEL_LIBRARY_FILE} in {pol_dir}; its features stay unannotated.")
+        return found
+    found = []
+    pattern = os.path.expanduser(f"{dataset_raw_dir}/{chrom}/**/*library-results.tsv")
+    for file_path in sorted(glob.glob(pattern, recursive=True)):
+        file_path_lower = file_path.lower()
+        file_polarity = next((code for code, name in _FILE_POLARITY.items() if name in file_path_lower), None)
+        if file_polarity is None:
+            log.warning("Skipping library-results file without recognized polarity: %s", file_path)
+            continue
+        if file_polarity in polarities:
+            found.append((file_path, file_polarity))
+    return found
+
+
+def read_mx_library_hits(dataset_raw_dir: str, chromatography, polarity,
+                         method: str = prep.DEFAULT_MX_METHOD) -> pd.DataFrame:
+    """
+    Every library hit of the configured chromatographies/polarities, in GNPS2 FBMN
+    library-results columns (``#Scan#``, ``MQScore``, ``SharedPeaks``, ``InChIKey``,
+    ``Compound_Name``, ...), with ``metabolite_id`` = the hit feature's ``CompoundID``
+    (``mx_<scan>``, suffixed ``_<chromatography>_<polarity>`` when several combinations are
+    configured). Empty when no library-search file is found.
+    """
+    prep._check_choice(method, prep.MX_METHODS, "datasets.mx.method")
+    chromatographies = normalize_mx_config_values(chromatography, "chromatography")
+    polarities = normalize_mx_polarities(polarity)
+    multigroup = len(chromatographies) > 1 or len(polarities) > 1
+    frames = []
+    for chrom in chromatographies:
+        for file_path, polarity_code in _mx_library_files(dataset_raw_dir, chrom, polarities, method):
+            if method == "everything_bagel":
+                df = _read_everything_bagel_library(file_path)
+            else:
+                df = pd.read_csv(file_path, sep="\t")
+            df["metabolite_id"] = _mx_feature_ids(df["#Scan#"], chrom, polarity_code, multigroup)
+            frames.append(df)
+    if not frames:
+        log.warning(f"No library-search results found under {dataset_raw_dir}; MX features stay unannotated.")
+        return pd.DataFrame()
+    return pd.concat(frames, axis=0, ignore_index=True)
+
+
+def _mx_optional_file(dataset_raw_dir: str, chrom: str, polarity_code: str, method: str,
+                      bagel_name: str, standard_suffix: Optional[str]) -> tuple[Optional[str], str]:
+    """One optional result file of a chromatography/polarity, and the pattern searched (for messages).
+
+    everything_bagel: ``<CHROM>/<POS|NEG>/[<task id>-]<bagel_name>``. standard: the single
+    ``<CHROM>/**/*_<positive|negative>_<standard_suffix>`` (None: the method has no such file).
+    Several standard matches are an error.
+    """
+    if method == "everything_bagel":
+        pattern = str(Path(dataset_raw_dir) / chrom / polarity_code / f"[<task id>-]{bagel_name}")
+        path = _everything_bagel_file(_mx_polarity_dir(dataset_raw_dir, chrom, polarity_code), bagel_name)
+        return (str(path) if path is not None else None), pattern
+    if standard_suffix is None:
+        return None, ""
+    pattern = str(Path(dataset_raw_dir) / chrom / "**" / f"*_{_FILE_POLARITY[polarity_code]}_{standard_suffix}")
+    found = sorted(glob.glob(os.path.expanduser(pattern), recursive=True))
+    if len(found) > 1:
+        raise ValueError(f"Several files match {pattern}: {found}. Keep one per chromatography and polarity.")
+    return (found[0] if found else None), pattern
+
+
+def _numeric_row_ids(values: pd.Series, column: str, path: str) -> pd.Series:
+    ids = pd.to_numeric(values, errors="coerce")
+    if ids.isna().any() or (ids % 1 != 0).any():
+        raise ValueError(f"{path}: column '{column}' must hold the integer feature row IDs.")
+    return ids.astype("int64")
+
+
+def read_mx_network(dataset_raw_dir: str, chromatography, polarity, method: str,
+                    feature_ids) -> pd.DataFrame:
+    """
+    The GNPS2 molecular network (``filtered_pairs.tsv``: ``CLUSTERID1``, ``CLUSTERID2``,
+    ``Cosine``; the cluster IDs are feature row IDs) between features of the data.
+
+    Everything Bagel: ``<CHROM>/<POS|NEG>/[<task id>-]filtered_pairs.tsv``; standard (optional, the FBMN
+    task's file renamed): ``<CHROM>/**/*_<positive|negative>_filtered_pairs.tsv``. Feature IDs
+    are built as for the peak tables. Edges are kept when both ends are in ``feature_ids``
+    (isotopes and blank-filtered features drop out) and are undirected (``source < target``,
+    one row per pair). GNPS's ``ComponentIndex`` is not used: molecular families are
+    recomputed on the analysed features.
+
+    Returns:
+        ``MX_NETWORK_COLUMNS`` with an ``edge`` index; empty when no file is found.
+    """
+    prep._check_choice(method, prep.MX_METHODS, "datasets.mx.method")
+    chromatographies = normalize_mx_config_values(chromatography, "chromatography")
+    polarities = normalize_mx_polarities(polarity)
+    multigroup = len(chromatographies) > 1 or len(polarities) > 1
+    keep = set(feature_ids)
+    frames = []
+    for chrom in chromatographies:
+        for polarity_code in polarities:
+            path, pattern = _mx_optional_file(dataset_raw_dir, chrom, polarity_code, method,
+                                              EVERYTHING_BAGEL_NETWORK_FILE, STANDARD_NETWORK_SUFFIX)
+            if path is None:
+                log.info(f"No molecular-network file ({pattern}); {chrom} {polarity_code} features get no "
+                         "molecular-network context.")
+                continue
+            pairs = pd.read_csv(path, sep="\t")
+            missing = [c for c in ("CLUSTERID1", "CLUSTERID2", "Cosine") if c not in pairs.columns]
+            if missing:
+                raise ValueError(f"Molecular-network file {path} is missing column(s) {missing}.")
+            a = _mx_feature_ids(_numeric_row_ids(pairs["CLUSTERID1"], "CLUSTERID1", path), chrom, polarity_code,
+                                multigroup)
+            b = _mx_feature_ids(_numeric_row_ids(pairs["CLUSTERID2"], "CLUSTERID2", path), chrom, polarity_code,
+                                multigroup)
+            edges = pd.DataFrame({"source": a.where(a < b, b), "target": b.where(a < b, a),
+                                  "cosine": pd.to_numeric(pairs["Cosine"], errors="coerce")})
+            inside = edges["source"].isin(keep) & edges["target"].isin(keep) & (edges["source"] != edges["target"])
+            log.info(f"Molecular network {path}: {len(edges)} edges, {int(inside.sum())} between features "
+                     "of the data.")
+            frames.append(edges[inside])
+    if not frames:
+        return pd.DataFrame(columns=list(MX_NETWORK_COLUMNS), index=pd.RangeIndex(0, name="edge"))
+    out = (pd.concat(frames, ignore_index=True)
+           .sort_values("cosine", ascending=False)
+           .drop_duplicates(["source", "target"])
+           .sort_values(["source", "target"])
+           .reset_index(drop=True))
+    out.index.name = "edge"
+    return out
+
+
+def read_mx_formulas(dataset_raw_dir: str, chromatography, polarity, method: str) -> pd.DataFrame:
+    """
+    Everything Bagel predicted molecular formulas (``formula_consensus.tsv``), indexed by
+    feature ID, with ``MX_FORMULA_COLUMNS``: ``predicted_formula`` = ``consensus_formula``
+    (accepted BUDDY formulas at estimated FDR <= 0.05, one-hop network consensus, or the
+    library hit's formula) and ``formula_source`` (which of these). Features without a
+    consensus formula (low-confidence or no candidate) are left out. Empty for the standard
+    method or when no file is found.
+    """
+    prep._check_choice(method, prep.MX_METHODS, "datasets.mx.method")
+    empty = pd.DataFrame(columns=list(MX_FORMULA_COLUMNS), dtype=object)
+    if method != "everything_bagel":
+        return empty
+    chromatographies = normalize_mx_config_values(chromatography, "chromatography")
+    polarities = normalize_mx_polarities(polarity)
+    multigroup = len(chromatographies) > 1 or len(polarities) > 1
+    frames = []
+    for chrom in chromatographies:
+        for polarity_code in polarities:
+            path, pattern = _mx_optional_file(dataset_raw_dir, chrom, polarity_code, method,
+                                              EVERYTHING_BAGEL_FORMULA_FILE, None)
+            if path is None:
+                log.info(f"No formula file ({pattern}); {chrom} {polarity_code} features get no predicted formula.")
+                continue
+            table = pd.read_csv(path, sep="\t", dtype=str, keep_default_na=False)
+            missing = [c for c in ("feature_id", "consensus_formula", "formula_source") if c not in table.columns]
+            if missing:
+                raise ValueError(f"Formula file {path} is missing column(s) {missing}.")
+            formula = table["consensus_formula"].str.strip()
+            table = table[formula.ne("") & formula.str.upper().ne("N/A")]
+            ids = _mx_feature_ids(_numeric_row_ids(table["feature_id"], "feature_id", path), chrom, polarity_code,
+                                  multigroup)
+            source = table["formula_source"].str.strip()
+            frame = pd.DataFrame({"predicted_formula": table["consensus_formula"].str.strip().to_numpy(),
+                                  "formula_source": source.where(source != "", None).to_numpy()},
+                                 index=pd.Index(ids.to_numpy()))
+            log.info(f"Predicted formulas {path}: {len(frame)} features with a consensus formula "
+                     f"({frame['formula_source'].value_counts().to_dict()}).")
+            frames.append(frame)
+    if not frames:
+        return empty
+    out = pd.concat(frames)
+    return out[~out.index.duplicated()]
+
+
 def generate_mx_annotation_table(
     raw_data: pd.DataFrame,
     dataset_raw_dir: str,
@@ -4671,9 +4773,30 @@ def generate_mx_annotation_table(
     inchikey_col: str = None,
     overwrite: bool = False,
     chromatography=None,
+    library_filter: Optional[dict] = None,
+    compound_matching: Optional[dict] = None,
+    method: str = prep.DEFAULT_MX_METHOD,
+    blank_filter: Optional[dict] = None,
 ) -> pd.DataFrame:
     """
     Generate metabolite ID to annotation mapping table for metabolomics data.
+
+    Library hits are read by ``read_mx_library_hits`` (``method``'s files, in the GNPS2 FBMN
+    library-results columns).
+
+    With ``library_filter.enabled`` (default), GNPS library hits are kept only when
+    ``MQScore >= min_cosine`` and ``SharedPeaks >= min_shared_peaks`` (a null threshold is
+    not applied; defaults ``MX_LIBRARY_FILTER_DEFAULTS``); disabled, every hit is used. The
+    kept hits of a feature are pooled (unique values joined with ';;').
+
+    Besides the pooled library columns, every feature gets ``mz`` and ``rt`` (from the
+    peak table) and the ``COMPOUND_HIT_COLUMNS`` of ``choose_compound_hits``: one identifying
+    hit (the best structure-bearing hit, or a near-tie within ``compound_matching.fallback_margin``
+    when the best one's structure is in neither database) defines ``compound_key`` ('' when
+    unannotated), ``compound_hit``, ``compound_hit_rank`` and the ModelSEED (``modelseed_id``)
+    and KEGG (``kegg_compound``) compounds, resolved by ``resolve_compound`` (exact key, then 25
+    characters, then the planar skeleton; tier in ``modelseed_match`` / ``kegg_match``).
+    ``library_score`` is the best MQScore. The other hits are display only.
 
     Args:
         raw_data: Raw metabolomics data DataFrame
@@ -4684,15 +4807,22 @@ def generate_mx_annotation_table(
         inchikey_col: Exact column header in the library-results file containing InChIKey values.
             Required — raises ValueError if not provided.
         overwrite: Overwrite existing output if True
+        chromatography: Configured chromatography folder(s).
+        library_filter: ``{enabled, min_cosine, min_shared_peaks}`` (datasets.mx.library_filter).
+        compound_matching: ``{fallback_margin}`` (datasets.mx.compound_matching).
+        method: ``datasets.mx.method`` (``prep.MX_METHODS``).
+        blank_filter: ``datasets.mx.blank_filter`` (everything_bagel only; for the features' m/z and RT).
 
     Returns:
-        pd.DataFrame: annotation_table DataFrame
+        pd.DataFrame: annotation_table DataFrame indexed by ``metabolome_id``
     """
     if not inchikey_col:
         raise ValueError(
             "inchikey_col must be specified in datasets.mx.annotation_columns.inchikey_col "
             "in data_processing.yml."
         )
+    lib_filter = library_filter_settings(library_filter)
+    matching = compound_matching_settings(compound_matching)
 
     # Get metabolite IDs from raw data
     if not raw_data.empty:
@@ -4705,132 +4835,80 @@ def generate_mx_annotation_table(
 
     log.info(f"Found {len(metabolite_ids)} metabolites in raw data")
 
-    # Find and process FBMN library-results files
-    log.info(f"Looking for FBMN library-results files in {dataset_raw_dir}")
-
     chromatographies = normalize_mx_config_values(chromatography, "chromatography")
     polarities = normalize_mx_polarities(polarity)
-    multigroup = len(chromatographies) > 1 or len(polarities) > 1
-    fbmn_data = pd.DataFrame()
-    try:
-        all_fbmn_data = []
-        file_polarities = {"POS": "positive", "NEG": "negative"}
-        for chrom in chromatographies:
-            compound_files = glob.glob(
-                os.path.expanduser(
-                    f"{dataset_raw_dir}/{chrom}/**/*library-results.tsv"
-                ),
-                recursive=True,
+    log.info(f"Looking for {method} library-search results in {dataset_raw_dir}")
+    fbmn_data = read_mx_library_hits(dataset_raw_dir, chromatographies, polarities, method)
+
+    best = pd.DataFrame(columns=list(COMPOUND_HIT_COLUMNS))
+    if not fbmn_data.empty:
+        if inchikey_col not in fbmn_data.columns:
+            raise ValueError(
+                f"InChIKey column '{inchikey_col}' not found in library-results file. "
+                f"Available columns: {list(fbmn_data.columns)}. "
+                "Update datasets.mx.annotation_columns.inchikey_col in data_processing.yml."
             )
-            for file_path in compound_files:
-                file_path_lower = file_path.lower()
-                file_polarity = next(
-                    (
-                        code for code, name in file_polarities.items()
-                        if name in file_path_lower
-                    ),
-                    None,
-                )
-                if file_polarity is None:
-                    log.warning(
-                        "Skipping library-results file without recognized polarity: %s",
-                        file_path,
-                    )
-                    continue
-                if file_polarity not in polarities:
-                    continue
-                df = pd.read_csv(file_path, sep="\t")
-                df["metabolite_id"] = "mx_" + df["#Scan#"].astype(str)
-                if multigroup:
-                    df["metabolite_id"] += f"_{chrom.lower()}_{file_polarity.lower()}"
-                all_fbmn_data.append(df)
-        if all_fbmn_data:
-            fbmn_data = pd.concat(all_fbmn_data, axis=0, ignore_index=True)
+        n_hits, n_feats = len(fbmn_data), fbmn_data["metabolite_id"].nunique()
+        if lib_filter["enabled"]:
+            fbmn_data = filter_library_hits(fbmn_data, lib_filter["min_cosine"], lib_filter["min_shared_peaks"])
+        log.info(
+            f"Library filter ({describe_library_filter(lib_filter)}): kept {len(fbmn_data)}/{n_hits} hits, "
+            f"{fbmn_data['metabolite_id'].nunique()}/{n_feats} features with a hit."
+        )
+        # One identifying hit per feature, placed in ModelSEED and KEGG (tiered InChIKey match)
+        index = build_compound_index(Path(output_dir) / "modelseed_compounds.tsv")
+        best = choose_compound_hits(fbmn_data[fbmn_data["metabolite_id"].isin(metabolite_ids)], inchikey_col,
+                                    index, matching["fallback_margin"])
 
-    except Exception as e:
-        log.warning(f"Error reading compound files: {e}")
-
-    # Create annotation mapping for all metabolites
+    # Pool the kept hits per metabolite
     log.info("Creating metabolite annotation mapping...")
-    mapping_data = []
-
-    for met_id in tqdm(sorted(metabolite_ids), desc="Processing metabolites", unit="metabolite"):
-        if not fbmn_data.empty:
-            matches = fbmn_data[fbmn_data['metabolite_id'] == met_id]
-            if len(matches) > 0:
-                def concat_unique_values(series):
-                    """Concatenate unique non-null values with ;;"""
-                    unique_vals = sorted({
-                        str(val).strip() for val in series.dropna()
-                        if str(val).strip() and str(val).strip().lower() not in ['nan', 'none', '']
-                    })
-                    return ';;'.join(unique_vals) if unique_vals else None
-
-                if inchikey_col not in matches.columns:
-                    raise ValueError(
-                        f"InChIKey column '{inchikey_col}' not found in library-results file. "
-                        f"Available columns: {list(matches.columns)}. "
-                        "Update datasets.mx.annotation_columns.inchikey_col in data_processing.yml."
-                    )
-                inchikey_values = matches[inchikey_col].dropna().tolist()
-
-                mapping_data.append({
-                    'metabolite_id': met_id,
-                    'molecular_formula': concat_unique_values(matches.get('molecular_formula', pd.Series())),
-                    'Compound_Name': concat_unique_values(matches.get('Compound_Name', pd.Series())),
-                    'Smiles': concat_unique_values(matches.get('Smiles', pd.Series())),
-                    'INCHI': concat_unique_values(matches.get('INCHI', pd.Series())),
-                    'InChiKey': concat_unique_values(pd.Series(inchikey_values)),
-                    'superclass': concat_unique_values(matches.get('superclass', pd.Series())),
-                    'class': concat_unique_values(matches.get('class', pd.Series())),
-                    'subclass': concat_unique_values(matches.get('subclass', pd.Series())),
-                    'npclassifier_superclass': concat_unique_values(matches.get('npclassifier_superclass', pd.Series())),
-                    'npclassifier_class': concat_unique_values(matches.get('npclassifier_class', pd.Series())),
-                    'npclassifier_pathway': concat_unique_values(matches.get('npclassifier_pathway', pd.Series())),
-                    'library_usi': concat_unique_values(matches.get('library_usi', pd.Series()))
-                })
-                continue
-
-        mapping_data.append({
-            'metabolite_id': met_id,
-            'molecular_formula': None,
-            'Compound_Name': None,
-            'Smiles': None,
-            'INCHI': None,
-            'InChiKey': None,
-            'superclass': None,
-            'class': None,
-            'subclass': None,
-            'npclassifier_superclass': None,
-            'npclassifier_class': None,
-            'npclassifier_pathway': None,
-            'library_usi': None
-        })
-
-    mapping_df = pd.DataFrame(mapping_data)
-    mapping_df.rename(columns={'metabolite_id': 'metabolome_id'}, inplace=True)
-    mapping_df = mapping_df.set_index('metabolome_id')
+    mapping_df = pd.DataFrame(
+        index=pd.Index(sorted(metabolite_ids), name="metabolome_id"),
+        columns=list(_MX_POOLED_COLUMNS),
+        dtype=object,
+    )
+    if not fbmn_data.empty:
+        grouped = fbmn_data[fbmn_data["metabolite_id"].isin(metabolite_ids)].groupby("metabolite_id")
+        for out_col in _MX_POOLED_COLUMNS:
+            src_col = inchikey_col if out_col == "InChiKey" else out_col
+            if src_col in fbmn_data.columns:
+                mapping_df[out_col] = grouped[src_col].agg(_concat_unique_values).reindex(mapping_df.index)
+    mapping_df = mapping_df.astype(object).where(mapping_df.notna(), None)  # None = no annotation
     mapping_df = mapping_df.map(lambda x: str(x).replace('|', ';;') if isinstance(x, str) else x)
     mapping_df['display_name'] = mapping_df['Compound_Name']
 
-    # Add ModelSEED cpd ID based on InChIKey (exact -> prefix -> fuzzy name fallback)
-    if not mapping_df.empty:
-        compounds_cache_path = Path(output_dir) / "modelseed_compounds.tsv"
-        exact_lookup = _build_inchikey_to_cpd(compounds_cache_path)
-        prefix_lookup = _build_inchikey_prefix_to_cpd(compounds_cache_path)
-        fuzzy_texts, fuzzy_cpds = _build_fuzzy_name_candidates(compounds_cache_path)
-
-        mapping_df["modelseed_id"] = mapping_df.apply(
-            lambda row: resolve_modelseed_ids(
-                row["InChiKey"],
-                row["Compound_Name"],
-                exact_lookup,
-                prefix_lookup,
-                fuzzy_texts,
-                fuzzy_cpds,
-            ),
-            axis=1,
-        )
+    # Measured m/z and retention time, then the identifying library hit and its database IDs
+    feature_info = get_mx_feature_info(dataset_raw_dir, chromatographies, polarities, method, blank_filter)
+    mapping_df["mz"] = feature_info["mz"].reindex(mapping_df.index)
+    mapping_df["rt"] = feature_info["rt"].reindex(mapping_df.index)
+    n_no_mz = int(mapping_df["mz"].isna().sum())
+    if n_no_mz:
+        log.warning(f"{n_no_mz}/{len(mapping_df)} metabolites have no m/z / retention time in the peak tables.")
+    # Predicted molecular formulas (everything_bagel; display only, never an annotation term)
+    formulas = read_mx_formulas(dataset_raw_dir, chromatographies, polarities, method)
+    if not formulas.empty:
+        for col in MX_FORMULA_COLUMNS:
+            values = formulas[col].reindex(mapping_df.index)
+            mapping_df[col] = values.astype(object).where(values.notna(), None)
+        log.info(f"{int(mapping_df['predicted_formula'].notna().sum())}/{len(mapping_df)} metabolites have a "
+                 "predicted formula.")
+    best = best.reindex(mapping_df.index)
+    for col in COMPOUND_HIT_COLUMNS:
+        if col == "compound_key":
+            mapping_df[col] = best[col].fillna("").astype(str)
+        elif col in ("compound_hit_rank", "library_score"):
+            mapping_df[col] = pd.to_numeric(best[col], errors="coerce")
+        else:
+            mapping_df[col] = best[col].astype(object).where(best[col].notna(), None)
+    keyed = mapping_df.index[mapping_df["compound_key"] != ""]
+    n_fallback = int((mapping_df.loc[keyed, "compound_hit_rank"] > 1).sum())
+    log.info(f"Compound matching (fallback_margin {matching['fallback_margin']}): {n_fallback} of the "
+             f"{len(keyed)} features with a structure use a lower-ranked hit, because their best hit's "
+             "structure is in neither ModelSEED nor KEGG.")
+    for col, label in (("modelseed_match", "ModelSEED compound"), ("kegg_match", "KEGG compound")):
+        tiers = mapping_df.loc[keyed, col].value_counts().to_dict()
+        log.info(f"{label} matches of the {len(keyed)} features with a structure: "
+                 f"{sum(tiers.values())} ({tiers}); unmatched {len(keyed) - sum(tiers.values())}")
 
     if not raw_data.empty and not mapping_df.empty:
         _validate_annotation_metabolite_ids(mapping_df, raw_data)
@@ -4849,16 +4927,38 @@ def generate_mx_annotation_table(
     multi_annotation_count = 0
     for col in ['Compound_Name', 'superclass', 'class', 'subclass']:
         if col in mapping_df.columns:
-            multi_count = mapping_df[col].str.contains(';;', na=False).sum()
+            multi_count = mapping_df[col].astype("string").str.contains(';;', na=False).sum()
             if multi_count > 0:
                 multi_annotation_count = max(multi_annotation_count, multi_count)
 
+    keys = mapping_df["compound_key"][mapping_df["compound_key"] != ""]
     log.info(f"Created annotation mapping with {total_rows} rows")
     log.info(f"Metabolites with annotations: {annotated_count}")
     log.info(f"Metabolites without annotations: {total_rows - annotated_count}")
     log.info(f"Metabolites with multiple annotations: {multi_annotation_count}")
+    log.info(
+        f"Metabolites with a compound key: {len(keys)} ({keys.nunique()} distinct compounds; "
+        f"{int(keys.duplicated(keep=False).sum())} features share their compound with another feature)"
+    )
 
     return mapping_df
+
+
+def _check_gene_id_column(annotation_df: pd.DataFrame, col: str, delimiter: str, kind: str, key: str) -> int:
+    """Warn when the configured EC (``kind`` 'ec') or KO ('ko') column is missing or holds no valid
+    ID (e.g. KOG IDs in the KO column); returns the number of genes with a valid ID."""
+    label = "complete EC numbers" if kind == "ec" else "KEGG KO accessions (K#####)"
+    if col not in annotation_df.columns:
+        log.warning(f"  {key} '{col}' is not a column of the annotation files: no genes reach KEGG/ModelSEED "
+                    f"through it. Columns: {list(annotation_df.columns)}")
+        return 0
+    n = int(sum(bool(_parse_kegg_gene_ids(c, delimiter, kind)) for c in annotation_df[col]))
+    if n == 0:
+        log.warning(f"  {key} '{col}' holds no {label}; check datasets.<tx|px>.annotation_columns "
+                    f"(leave kegg_id_col empty when the files have no KO column).")
+    else:
+        log.info(f"  {key} '{col}': {n}/{len(annotation_df)} annotated genes have {label}.")
+    return n
 
 
 def generate_tx_annotation_table(
@@ -4895,37 +4995,33 @@ def generate_tx_annotation_table(
       differs from ``gff_quant_id``, the GFF3 is used to build a bridge that
       re-keys annotation rows to the quant-data identifier.
 
-    When ``gff_quant_id == gff_annot_id`` (the common case) no GFF3 file is
-    required.  A GFF3 file is only needed -- and validated -- when the two IDs
-    differ.
+    When ``gff_quant_id == gff_annot_id`` (the common case) no GFF3 is
+    required; when they differ, ``gff_table`` (``read_gff``) bridges them.
 
     Both default to the first column header of ``raw_data`` when not supplied.
 
-    If ``gff_table`` is supplied (a pre-parsed flat DataFrame produced by
-    ``TX.load_gff()``) it is forwarded to the internal helpers so the GFF3
-    file is not re-read from disk.
-
     Args:
         raw_data (pd.DataFrame): Raw transcriptomics / proteomics data.
-        raw_data_dir (str): Directory containing annotation table files and
-            optionally a GFF3 file.
+        raw_data_dir (str): Directory containing the annotation table files.
         output_dir (str): Output directory for saving the merged annotation table.
         output_filename (str): Filename for the output annotation table.
         gff_quant_id (str): GFF attribute matching the first column of counts.csv.
         gff_annot_id (str): GFF attribute matching the first column of annotation files.
         ec_number_col (str): Exact column header in the annotation file containing EC numbers.
             Required — raises ValueError if not provided.
-        kegg_id_col (str): Exact column header in the annotation file containing KEGG IDs / KO accessions.
-            Required — raises ValueError if not provided.
+        kegg_id_col (str, optional): Exact column header in the annotation file containing KEGG
+            KO accessions. Leave empty (None) when the annotation files have no KO column
+            (e.g. EC-only JGI Phycocosm tables); genes then reach KEGG through EC numbers only.
         ec_delimiter (str): Delimiter used to split multiple EC numbers within a cell (default ',').
         kegg_id_delimiter (str): Delimiter used to split multiple KEGG IDs within a cell (default ',').
         prefix (str): Feature-ID prefix ("tx" or "px").
-        gff_table (pd.DataFrame, optional): Pre-parsed GFF3 flat table from
-            ``TX.load_gff()``.  When provided the GFF3 file is not re-read.
+        gff_table (pd.DataFrame, optional): GFF3 table (``read_gff``); required
+            when the two IDs differ.
 
     Returns:
-        pd.DataFrame: Merged annotation table indexed by ``gff_annot_id``
-            with all annotation columns from every input file.
+        pd.DataFrame: Merged annotation table indexed by the feature ID (the
+            prefixed ``gff_quant_id``, one row per gene) with all annotation
+            columns from every input file.
     """
 
     if not ec_number_col:
@@ -4933,12 +5029,6 @@ def generate_tx_annotation_table(
             "ec_number_col must be specified in datasets.tx.annotation_columns.ec_number_col "
             "in data_processing.yml."
         )
-    if not kegg_id_col:
-        raise ValueError(
-            "kegg_id_col must be specified in datasets.tx.annotation_columns.kegg_id_col "
-            "in data_processing.yml."
-        )
-
     # Fall back to the first column of raw_data when not configured
     fallback = raw_data.columns[0] if not raw_data.empty else "ID"
     gff_quant_id = gff_quant_id or fallback
@@ -4948,7 +5038,8 @@ def generate_tx_annotation_table(
     log.info(f"  gff_quant_id: '{gff_quant_id}'")
     log.info(f"  gff_annot_id: '{gff_annot_id}'")
     log.info(f"  ec_number_col: '{ec_number_col}' (delimiter: '{ec_delimiter}')")
-    log.info(f"  kegg_id_col: '{kegg_id_col}' (delimiter: '{kegg_id_delimiter}')")
+    log.info(f"  kegg_id_col: '{kegg_id_col}' (delimiter: '{kegg_id_delimiter}')" if kegg_id_col
+             else "  kegg_id_col: none (KEGG links through EC numbers only)")
 
     # Rename counts.csv first column to gff_quant_id if needed
     if not raw_data.empty and raw_data.columns[0] != gff_quant_id:
@@ -4958,7 +5049,7 @@ def generate_tx_annotation_table(
         raw_data = raw_data.rename(columns={raw_data.columns[0]: gff_quant_id})
 
     # Upfront GFF3 attribute validation (no-op when IDs are identical)
-    _validate_gff_attributes(raw_data_dir, gff_quant_id, gff_annot_id, gff_table=gff_table)
+    _validate_gff_attributes(gff_quant_id, gff_annot_id, gff_table)
 
     # Build the merged annotation table generically
     annotation_df = _process_generic_annotations(
@@ -4973,70 +5064,114 @@ def generate_tx_annotation_table(
     else:
         raise ValueError("Either input raw_data or computed annotation_df is empty. Cannot validate gene IDs.")
 
-    annotation_df = annotation_df.set_index(gff_annot_id)
+    # Keyed by the feature ID (the prefixed quant ID), the key of the data and of the integrated table
+    annotation_df = annotation_df.set_index(gff_quant_id)
     annotation_df = annotation_df.map(lambda x: str(x).replace('|', ';;') if isinstance(x, str) else x)
 
     if not annotation_df.empty:
-        if ec_number_col not in annotation_df.columns:
-            log.warning(
-                "  EC number column '%s' not found in annotation table columns: %s. "
-                "Skipping modelseed_rxn lookup.",
-                ec_number_col, list(annotation_df.columns),
-            )
-        else:
-            log.info("  Using column '%s' for modelseed_rxn lookup.", ec_number_col)
+        _check_gene_id_column(annotation_df, ec_number_col, ec_delimiter, "ec", "ec_number_col")
+        if kegg_id_col:
+            _check_gene_id_column(annotation_df, kegg_id_col, kegg_id_delimiter, "ko", "kegg_id_col")
+        if ec_number_col in annotation_df.columns:
+            # Complete EC numbers -> live ModelSEED reactions (the gene side of the ModelSEED layer)
             ec_to_rxn = _build_ec_to_rxn(cache_path=Path(output_dir) / "modelseed_reactions.tsv")
-            annotation_df['modelseed_rxn'] = _merge_multivalue_lookup(
-                annotation_df[ec_number_col], ec_to_rxn, key_sep=ec_delimiter, val_sep=";"
-            )
+            annotation_df["modelseed_rxn"] = [
+                ec_cell_to_modelseed_rxns(c, ec_delimiter, ec_to_rxn) for c in annotation_df[ec_number_col]
+            ]
+            n = int(annotation_df["modelseed_rxn"].notna().sum())
+            log.info(f"  {n}/{len(annotation_df)} annotated genes reach a ModelSEED reaction through "
+                     f"'{ec_number_col}'.")
 
     write_integration_file(annotation_df, output_dir, output_filename, indexing=True)
 
     return annotation_df
+
+DEFAULT_EXCLUDED_KEGG_CATEGORIES = ("Human Diseases", "Organismal Systems", "Drug Development")
+GENE_DATASETS = ("tx", "px")  # datasets whose genes define genome support for KEGG/ModelSEED terms
+# analysis.annotation defaults (analysis.yml)
+ANNOTATION_DEFAULTS = {
+    "go_propagation": True,
+    "exclude_kegg_categories": list(DEFAULT_EXCLUDED_KEGG_CATEGORIES),
+    "require_genome_support": True,
+}
+
+
+def _has_annotation(frame: pd.DataFrame) -> pd.Series:
+    """Rows with at least one non-missing value ('Unassigned', '' and NaN are missing)."""
+    if frame.shape[1] == 0:
+        return pd.Series(False, index=frame.index)
+    values = frame.astype(object)
+    return (values.notna() & ~values.isin(["Unassigned", ""])).any(axis=1)
+
 
 def annotate_integrated_features(
     integrated_data: pd.DataFrame,
     datasets: List = None,
     output_dir: str = None,
     cache_dir: str = None,
-    output_filename: str = None
+    output_filename: str = None,
+    annotation_config: Optional[dict] = None,
 ) -> pd.DataFrame:
     """
     Build a combined annotation dataframe for integrated features from multiple datasets.
 
+    Steps: join every dataset's annotation table (columns prefixed ``<dataset>_``);
+    propagate GO terms to their ancestors (``go_propagation``); add the two shared
+    cross-omic layers -- KEGG pathway/module/reaction (``add_kegg_pathway_annotations``) and
+    ModelSEED reaction / MetaCyc pathway / SEED subsystem (``add_modelseed_annotations``);
+    then keep only organism-relevant terms (``exclude_kegg_categories`` for KEGG maps,
+    ``require_genome_support`` for every level of both layers; see ``filter_kegg_annotations``
+    and ``filter_by_genome_support``).
+
+    Genes/proteins reach both layers through their EC numbers (and KO accessions for KEGG);
+    metabolites through the compound of their best library hit (``<ds>_kegg_compound``,
+    ``<ds>_modelseed_id``, written by ``generate_mx_annotation_table``).
+
     Parameters
     ----------
     integrated_data : pd.DataFrame
-        Integrated feature matrix (features x samples)
+        Its index lists the (dataset-prefixed) features to annotate: every feature the explorer
+        tests, i.e. the integrated features and all features of each dataset's ``log_data``.
     datasets : List, optional
         List of dataset objects with annotation_table attributes
     output_dir : str, optional
         Directory to save the annotation results
+    cache_dir : str
+        Project cache directory (ModelSEED, KEGG and GO downloads)
     output_filename : str, default "integrated_features_annotated"
         Filename for the output annotation table
+    annotation_config : dict, optional
+        ``analysis.annotation`` (keys of ``ANNOTATION_DEFAULTS``).
 
     Returns
     -------
     pd.DataFrame
         Combined annotation dataframe with columns for each annotation type
-        and one row per feature from integrated_data
+        and one row per feature of ``integrated_data``'s index. Text columns use
+        'Unassigned' for missing values; numeric columns (``mx_mz``, ``mx_rt``,
+        ``mx_library_score``) stay numeric (NaN) and ``mx_compound_key`` is ''.
     """
+    from tools import annotation_types as annot
+
+    cfg = {**ANNOTATION_DEFAULTS, **(annotation_config or {})}
+    cache_dir = Path(cache_dir) if cache_dir else None
 
     all_features = integrated_data.index.tolist()
-    log.info(f"Annotating {len(all_features)} features from integrated data")
+    log.info(f"Annotating {len(all_features)} features (integrated and tested features)")
 
     final_annotation_df = pd.DataFrame(index=all_features)
     final_annotation_df.index.name = 'feature_id'
 
     dataset_stats = {}
 
-    # Collect explicit column names from each dataset's config for pathway lookups
-    # After joining, annotation columns are prefixed with dataset_name (e.g. tx_EC, mx_InChiKey)
-    ec_cols: List[str] = []
-    kegg_id_cols: List[str] = []
+    # Prefixed source columns of the shared layers (after joining, e.g. tx_EC, mx_kegg_compound)
     ec_delimiters: Dict[str, str] = {}
     kegg_id_delimiters: Dict[str, str] = {}
-    inchikey_col: Optional[str] = None
+    compound_cols: List[str] = []      # mx KEGG compound IDs
+    cpd_cols: List[str] = []           # mx ModelSEED compound IDs
+    rxn_cols: List[str] = []           # tx/px ModelSEED reactions
+    # Full tx/px annotation tables (every annotated gene, measured or not) for genome support
+    genome_frames: List[pd.DataFrame] = []
 
     if datasets is not None:
         for dataset in datasets:
@@ -5064,49 +5199,100 @@ def annotate_integrated_features(
                 log.info(f"  Features with annotations: {len(matches)}")
                 log.info(f"  Annotation columns added: {len(ann_table.columns)}")
 
-                # Collect prefixed column names for pathway lookups from dataset config
                 ds_name = dataset.dataset_name
-                if hasattr(dataset, 'ec_number_col') and dataset.ec_number_col:
-                    prefixed_ec = f"{ds_name}_{dataset.ec_number_col}"
-                    if prefixed_ec in final_annotation_df.columns:
-                        ec_cols.append(prefixed_ec)
-                        ec_delimiters[prefixed_ec] = getattr(dataset, "ec_delimiter", ",") or ","
-                if hasattr(dataset, 'kegg_id_col') and dataset.kegg_id_col:
-                    prefixed_ko = f"{ds_name}_{dataset.kegg_id_col}"
-                    if prefixed_ko in final_annotation_df.columns:
-                        kegg_id_cols.append(prefixed_ko)
-                        kegg_id_delimiters[prefixed_ko] = getattr(dataset, "kegg_id_delimiter", ",") or ","
-                if hasattr(dataset, 'inchikey_col') and dataset.inchikey_col:
-                    # MX annotation table stores InChIKey under the fixed output column 'InChiKey'
-                    prefixed_ik = f"{ds_name}_InChiKey"
-                    if prefixed_ik in final_annotation_df.columns:
-                        inchikey_col = prefixed_ik
+                ds_ec, ds_ko, ds_rxn = {}, {}, []
+                if getattr(dataset, 'ec_number_col', None):
+                    c = f"{ds_name}_{dataset.ec_number_col}"
+                    if c in ann_table.columns:
+                        ds_ec[c] = getattr(dataset, "ec_delimiter", ",") or ","
+                if getattr(dataset, 'kegg_id_col', None):
+                    c = f"{ds_name}_{dataset.kegg_id_col}"
+                    if c in ann_table.columns:
+                        ds_ko[c] = getattr(dataset, "kegg_id_delimiter", ",") or ","
+                if f"{ds_name}_modelseed_rxn" in ann_table.columns:
+                    ds_rxn.append(f"{ds_name}_modelseed_rxn")
+                for col, out in ((f"{ds_name}_kegg_compound", compound_cols), (f"{ds_name}_modelseed_id", cpd_cols)):
+                    if col in ann_table.columns:
+                        out.append(col)
+                ec_delimiters.update(ds_ec)
+                kegg_id_delimiters.update(ds_ko)
+                rxn_cols.extend(ds_rxn)
+                if ds_name in GENE_DATASETS:
+                    genome_frames.append(ann_table[list(dict.fromkeys([*ds_ec, *ds_ko, *ds_rxn]))])
 
-    final_annotation_df = add_modelseed_pathway_column(
-        final_annotation_df,
-        cache_path=Path(cache_dir) / "modelseed_reactions.tsv",
-        ec_cols=ec_cols or None,
-        inchikey_col=inchikey_col,
-    )
+    dataset_names = [d.dataset_name for d in datasets] if datasets is not None else []
 
+    # GO true-path propagation (ancestors over is_a and part_of, namespace roots excluded)
+    go_cols = annot.go_term_columns(final_annotation_df.columns, dataset_names)
+    if not cfg["go_propagation"]:
+        log.info("GO propagation disabled (analysis.annotation.go_propagation: false).")
+    elif not go_cols:
+        log.info("GO propagation: no GO term columns in the annotation tables.")
+    else:
+        obo_path = fetch_go_basic_obo(cache_dir) if cache_dir else None
+        if obo_path is None:
+            log.warning("GO propagation skipped: go-basic.obo is not available.")
+        else:
+            final_annotation_df = propagate_go_annotations(final_annotation_df, go_cols, parse_go_obo(obo_path))
+
+    # Shared layer 1: KEGG pathway / module / reaction
     final_annotation_df = add_kegg_pathway_annotations(
         final_annotation_df,
-        cache_dir=Path(cache_dir) if cache_dir else None,
-        inchikey_col=inchikey_col,
+        cache_dir=cache_dir,
+        compound_cols=compound_cols,
         ec_cols=ec_delimiters or None,
         ko_cols=kegg_id_delimiters or None,
     )
 
-    log_annotation_coverage(final_annotation_df, title="Pathway/module/reaction annotation coverage by data type")
+    # Shared layer 2: ModelSEED reaction / MetaCyc pathway / SEED subsystem
+    modelseed_lookups = None
+    if cache_dir is not None and (rxn_cols or cpd_cols):
+        modelseed_lookups = modelseed_term_lookups(cache_dir)
+        final_annotation_df = add_modelseed_annotations(
+            final_annotation_df, cache_dir, rxn_cols=rxn_cols, cpd_cols=cpd_cols, lookups=modelseed_lookups)
 
-    final_annotation_df = final_annotation_df.fillna('Unassigned')
+    # Organism relevance: KEGG BRITE categories, then genome support for both layers
+    final_annotation_df = filter_kegg_annotations(
+        final_annotation_df,
+        cache_dir=cache_dir,
+        exclude_categories=cfg["exclude_kegg_categories"],
+    )
+    if not cfg["require_genome_support"]:
+        log.info("Genome-support filter disabled (analysis.annotation.require_genome_support: false).")
+    elif not genome_frames:
+        log.info("Genome-support filter skipped: the run has no tx/px dataset.")
+    else:
+        genome_df = pd.concat(genome_frames, ignore_index=True)
+        support = kegg_genome_support(genome_df, ec_delimiters, kegg_id_delimiters, cache_dir=cache_dir)
+        if modelseed_lookups is not None:
+            support.update(modelseed_genome_support(genome_df, rxn_cols, modelseed_lookups))
+        if not any(support.values()):
+            log.warning("Genome-support filter skipped: no tx/px gene links to any KEGG or ModelSEED term "
+                        "(check datasets.<tx|px>.annotation_columns).")
+        else:
+            levels = [lv for lv in (*KEGG_LEVELS, *MODELSEED_LEVELS) if lv["col"] in support]
+            final_annotation_df = filter_by_genome_support(final_annotation_df, support, levels)
+
+    log_annotation_coverage(final_annotation_df, title="Shared KEGG and ModelSEED annotation coverage by data type")
+
+    # 'Unassigned' for text columns; numeric columns (m/z, RT, library score) stay numeric
+    # and compound keys are '' when unannotated
+    key_cols = [c for c in final_annotation_df.columns if str(c).endswith("_compound_key")]
+    numeric_cols = [c for c in final_annotation_df.columns
+                    if pd.api.types.is_numeric_dtype(final_annotation_df[c]) and final_annotation_df[c].notna().any()]
+    text_cols = [c for c in final_annotation_df.columns if c not in key_cols and c not in numeric_cols]
+    final_annotation_df[text_cols] = final_annotation_df[text_cols].fillna('Unassigned')
+    final_annotation_df[key_cols] = final_annotation_df[key_cols].fillna('')
 
     final_annotation_df = final_annotation_df.reset_index()
 
     n_features = len(final_annotation_df)
     n_annotation_cols = len(final_annotation_df.columns) - 1
+    # Measured m/z and RT describe every metabolite feature; they are not annotations
+    measured = {f"{ds}_{c}" for ds in dataset_names for c in ("mz", "rt", *MX_FORMULA_COLUMNS)}
+    annotation_cols = [c for c in final_annotation_df.columns[1:] if c not in measured]
 
-    non_unassigned_mask = (final_annotation_df.iloc[:, 1:] != 'Unassigned').any(axis=1)
+    non_unassigned_mask = _has_annotation(final_annotation_df[annotation_cols])
     n_annotated_features = non_unassigned_mask.sum()
 
     log.info(f"Overall annotation summary:")
@@ -5124,21 +5310,19 @@ def annotate_integrated_features(
                     final_annotation_df['feature_id'].isin(dataset_features)
                 ].index
 
-                dataset_annotation_cols = [col for col in final_annotation_df.columns
-                                         if col.startswith(f"{dataset_name}_")]
+                dataset_annotation_cols = [col for col in annotation_cols
+                                           if col.startswith(f"{dataset_name}_")]
 
                 if dataset_annotation_cols:
-                    dataset_annotated_mask = (
-                        ~final_annotation_df.loc[dataset_feature_indices, dataset_annotation_cols].isin(["Unassigned", "", None])
-                    ).any(axis=1)
-                    dataset_annotated_count = dataset_annotated_mask.sum()
+                    dataset_annotated_count = _has_annotation(
+                        final_annotation_df.loc[dataset_feature_indices, dataset_annotation_cols]
+                    ).sum()
                 else:
                     dataset_annotated_count = 0
 
-                any_annotation_mask = (
-                    ~final_annotation_df.loc[dataset_feature_indices, final_annotation_df.columns[1:]].isin(["Unassigned", "", None])
-                ).any(axis=1)
-                any_annotated_count = any_annotation_mask.sum()
+                any_annotated_count = _has_annotation(
+                    final_annotation_df.loc[dataset_feature_indices, annotation_cols]
+                ).sum()
 
                 annotation_rate = (dataset_annotated_count / len(dataset_features)) * 100 if dataset_features else 0
 
@@ -5183,82 +5367,6 @@ def split_list_cell(
     if not keep_empty:
         tokens = [t for t in tokens if t]
     return tokens
-
-MW_COMPOUND_URL = "https://www.metabolomicsworkbench.org/rest/compound/inchi_key/{}/all/"
-
-
-def fetch_kegg_id(
-    inchikey: str,
-    session: requests.Session,
-    timeout: int = 10,
-    retries: int = 3,
-    backoff: float = 1.0,
-) -> Optional[str]:
-    """Query MW REST API for one InChIKey and return its kegg_id (or None)."""
-    url = MW_COMPOUND_URL.format(inchikey)
-    for attempt in range(1, retries + 1):
-        try:
-            resp = session.get(url, timeout=timeout)
-            if resp.status_code == 404:
-                return None
-            resp.raise_for_status()
-            data = resp.json()
-            # API can return a dict, a list of dicts, or an "error" payload
-            if isinstance(data, list):
-                data = data[0] if data else {}
-            if not isinstance(data, dict):
-                return None
-            kegg_id = data.get("kegg_id")
-            return kegg_id if kegg_id else None
-        except (requests.RequestException, ValueError) as exc:
-            if attempt == retries:
-                log.warning(f"Warning: failed to fetch '{inchikey}' after {retries} attempts: {exc}")
-                return None
-            time.sleep(backoff * attempt)
-    return None
-
-
-def build_inchikey_kegg_lookup(
-    inchikeys: List[str],
-    delay: float = 0.2,
-    cache_path: Optional[Union[str, Path]] = None,
-) -> Dict[str, Optional[str]]:
-    """Query MW API for each InChIKey not already in cache; return {inchikey: kegg_id}."""
-
-    def fetch_missing(missing_keys: List[str]) -> Dict[str, Optional[str]]:
-        result: Dict[str, Optional[str]] = {}
-        with requests.Session() as session:
-            session.headers.update({"User-Agent": "inchikey-to-kegg-lookup/1.0"})
-            for key in tqdm(missing_keys, desc="Fetching KEGG IDs", unit="InChIKey"):
-                result[key] = fetch_kegg_id(key, session)
-                time.sleep(delay)
-        return result
-
-    return get_cached_lookup(inchikeys, cache_path, fetch_missing)
-
-
-def add_kegg_compound_id_column(
-    df: pd.DataFrame,
-    inchikey_col: str = "mx_InChiKey",
-    new_col: str = "mx_kegg_id",
-    delay: float = 0.2,
-    cache_path: Optional[Union[str, Path]] = None,
-) -> pd.DataFrame:
-    df = df.copy()
-    key_lists = df[inchikey_col].apply(
-        lambda cell: split_list_cell(cell, delimiter=";", keep_empty=True)
-    )
-    all_keys = sorted({k for keys in key_lists for k in keys if k})
-    lookup = build_inchikey_kegg_lookup(all_keys, delay=delay, cache_path=cache_path)
-
-    def map_row(keys: List[str]) -> Optional[str]:
-        if not keys or all(not k for k in keys):
-            return None
-        return ";".join((lookup.get(k) or "") if k else "" for k in keys)
-
-    df[new_col] = key_lists.apply(map_row)
-    return df
-
 
 def fetch_kegg_links_batch(
     ids: List[str],
@@ -5395,17 +5503,6 @@ def fetch_kegg_list_cached(
     return {}
 
 
-def fetch_kegg_pathway_names_cached(
-    cache_path: Optional[Union[str, Path]] = None,
-    timeout: int = 10,
-    retries: int = 3,
-    backoff: float = 1.0,
-) -> Dict[str, str]:
-    """KEGG reference pathway ID -> name ({'map00010': 'Glycolysis / Gluconeogenesis', ...})."""
-    return fetch_kegg_list_cached("pathway", cache_path=cache_path, timeout=timeout,
-                                  retries=retries, backoff=backoff)
-
-
 # KEGG link/pathway returns organism-agnostic reference maps ("path:map00860")
 # alongside KO-/EC-specific copies of the same map ("path:ko00860",
 # "path:ec00860"). Collapse everything to "path:map#####" so transcripts,
@@ -5414,16 +5511,10 @@ _KEGG_PATHWAY_ID_RE = re.compile(r"^(?:path:)?[a-z]{2,4}(\d{5})$")
 _KO_ID_RE = re.compile(r"^K\d{5}$")
 _EC_ID_RE = re.compile(r"^\d+\.\d+\.\d+\.n?\d+$")  # complete ECs only; partial (x.x.x.-) never link to pathways
 
-# KEGG "Global and overview maps" (map011xx / map012xx, e.g. map01100
-# Metabolic pathways). They contain most of metabolism, so they are kept in
-# the annotation table but can be dropped in enrichment (exclude_global_maps).
-KEGG_GLOBAL_MAP_RE = re.compile(r"^(?:path:)?map01[12]\d\d$")
-
 # Cofactor / currency compounds that participate in hundreds to thousands of
-# KEGG reactions (water alone is in >4,000). Linking a detected metabolite to
-# every such reaction or module would connect it to nearly every gene, so
-# these compounds are skipped for the module and reaction levels. Pathway
-# assignments are unaffected.
+# KEGG reactions (water alone is in >4,000) and in nearly every pathway map.
+# Linking a detected metabolite to every such pathway, module or reaction would
+# connect it to nearly every gene, so these compounds are skipped at all levels.
 KEGG_CURRENCY_COMPOUNDS = frozenset({
     "C00001",  # H2O
     "C00002",  # ATP
@@ -5550,7 +5641,7 @@ def add_kegg_link_column(
     df: pd.DataFrame,
     target: str,
     out_col: str,
-    kegg_id_col: Optional[str] = None,
+    compound_cols: Union[str, List[str], None] = None,
     ec_cols: Union[str, List[str], Dict[str, str], None] = None,
     ko_cols: Union[str, List[str], Dict[str, str], None] = None,
     exclude_compounds: Optional[set] = None,
@@ -5564,7 +5655,7 @@ def add_kegg_link_column(
     'reaction') to every feature and write it to ``out_col``.
 
     Each row's IDs are the union of what KEGG links to:
-      * its KEGG compound IDs in ``kegg_id_col`` (metabolites; ';'-separated),
+      * its KEGG compound IDs in ``compound_cols`` (metabolites; ';'-separated),
         minus any in ``exclude_compounds``,
       * its EC numbers in ``ec_cols`` and KO accessions in ``ko_cols``
         (genes/proteins).
@@ -5588,13 +5679,15 @@ def add_kegg_link_column(
         return build_kegg_link_lookup(all_ids, prefix=prefix, target=target,
                                       delay=delay, batch_size=batch_size, cache_path=_cache(src))
 
-    if kegg_id_col and kegg_id_col in df.columns:
-        cpd_lists = [
-            [c for c in split_list_cell(cell, delimiter=";", keep_empty=False) if c not in exclude_compounds]
-            for cell in df[kegg_id_col]
-        ]
-    else:
-        cpd_lists = [[] for _ in range(len(df))]
+    compound_cols = [compound_cols] if isinstance(compound_cols, str) else list(compound_cols or [])
+    compound_cols = [c for c in compound_cols if c in df.columns]
+    cpd_lists = [
+        list(dict.fromkeys(c for col in compound_cols
+                           for c in split_list_cell(row[col], delimiter=";", drop_sentinel="Unassigned",
+                                                    keep_empty=False)
+                           if c not in exclude_compounds))
+        for _, row in df[compound_cols].iterrows()
+    ] if compound_cols else [[] for _ in range(len(df))]
 
     if ec_cols or ko_cols:
         pairs = [get_ec_and_ko_ids(row, ec_cols, ko_cols) for _, row in df.iterrows()]
@@ -5660,10 +5753,9 @@ def add_kegg_name_column(
 def add_kegg_pathway_annotations(
     df: pd.DataFrame,
     cache_dir: Optional[Union[str, Path]] = None,
-    inchikey_col: Optional[str] = None,
+    compound_cols: Optional[List[str]] = None,
     ec_cols: Union[List[str], Dict[str, str], None] = None,
     ko_cols: Union[List[str], Dict[str, str], None] = None,
-    kegg_id_col: str = "mx_kegg_id",
     levels: Tuple[dict, ...] = KEGG_LEVELS,
     exclude_compounds: Optional[set] = KEGG_CURRENCY_COMPOUNDS,
     delay: float = 0.2,
@@ -5678,19 +5770,19 @@ def add_kegg_pathway_annotations(
       * ``kegg_module``   / ``kegg_module_name``   - KEGG modules (M#####), e.g. M00001 glycolysis
       * ``kegg_reaction`` / ``kegg_reaction_name`` - KEGG reactions (R#####)
 
-    Metabolites reach each level via InChIKey -> KEGG compound (``kegg_id_col``,
-    Metabolomics Workbench API) -> KEGG link; genes/proteins via the union of
-    their EC numbers and KO accessions -> KEGG link. Both routes write into the
-    same columns, so every data type shares one ID space per level.
+    Metabolites reach each level through the KEGG compound IDs of their best library hit
+    (``compound_cols``, e.g. ``mx_kegg_compound``); genes/proteins through the union of their EC
+    numbers and KO accessions. Both routes write into the same columns, so every data type
+    shares one ID space per level.
 
     Cofactor/currency compounds (``exclude_compounds``, default
-    KEGG_CURRENCY_COMPOUNDS) are not linked at the module and reaction levels,
-    where they would otherwise connect a metabolite to nearly every gene.
+    KEGG_CURRENCY_COMPOUNDS) are not linked at any level (pathway, module,
+    reaction), where they would otherwise connect a metabolite to nearly every gene.
 
     Parameters
     ----------
-    inchikey_col : str, optional
-        Prefixed column name containing InChIKey values (e.g. 'mx_InChiKey').
+    compound_cols : list of str, optional
+        Prefixed column name(s) holding ';'-separated KEGG compound IDs (e.g. 'mx_kegg_compound').
     ec_cols : list of str or {column: delimiter}, optional
         Prefixed column name(s) containing EC numbers (e.g. {'tx_EC': ','}).
     ko_cols : list of str or {column: delimiter}, optional
@@ -5701,34 +5793,24 @@ def add_kegg_pathway_annotations(
     df = df.copy()
     cache_dir = Path(cache_dir) if cache_dir else None
 
-    # Validate that provided columns actually exist in df
-    if inchikey_col and inchikey_col not in df.columns:
-        log.warning(f"KEGG annotation: InChIKey column '{inchikey_col}' not found in annotation table; skipping InChIKey route.")
-        inchikey_col = None
+    compound_cols = [c for c in (compound_cols or []) if c in df.columns]
     ec_cols = {c: d for c, d in _as_col_delimiters(ec_cols).items() if c in df.columns}
     ko_cols = {c: d for c, d in _as_col_delimiters(ko_cols).items() if c in df.columns}
 
-    if not (inchikey_col or ec_cols or ko_cols):
-        log.warning("KEGG annotation: no InChIKey, EC, or KO columns provided; skipping KEGG annotation.")
+    if not (compound_cols or ec_cols or ko_cols):
+        log.warning("KEGG annotation: no KEGG compound, EC, or KO columns provided; skipping KEGG annotation.")
         return df
-
-    if inchikey_col:
-        log.info(f"KEGG annotation: using InChIKey column '{inchikey_col}'")
-        df = add_kegg_compound_id_column(
-            df, inchikey_col=inchikey_col, new_col=kegg_id_col, delay=delay,
-            cache_path=cache_dir / "kegg_inchikey_to_id.json" if cache_dir else None,
-        )
-    if ec_cols or ko_cols:
-        log.info(f"KEGG annotation: using EC column(s) {list(ec_cols)}, KO column(s) {list(ko_cols)}")
+    log.info(f"KEGG annotation: compound column(s) {compound_cols}, EC column(s) {list(ec_cols)}, "
+             f"KO column(s) {list(ko_cols)}")
 
     prefixes = df.index.to_series().astype(str).str.split("_", n=1).str[0]
     for level in levels:
         target, col, name_col = level["target"], level["col"], level["name_col"]
         df = add_kegg_link_column(
             df, target=target, out_col=col,
-            kegg_id_col=kegg_id_col if inchikey_col else None,
+            compound_cols=compound_cols,
             ec_cols=ec_cols, ko_cols=ko_cols,
-            exclude_compounds=None if target == "pathway" else exclude_compounds,
+            exclude_compounds=exclude_compounds,
             delay=delay, batch_size=batch_size, cache_dir=cache_dir,
         )
         df = add_kegg_name_column(
@@ -5740,6 +5822,373 @@ def add_kegg_pathway_annotations(
         log.info(f"KEGG annotation: {col}: {n_terms} distinct terms; features annotated by dataset: {counts}")
 
     return df
+
+# -----------------------------------------------------------------------------
+# Organism relevance of KEGG terms: BRITE pathway categories and genome support
+# -----------------------------------------------------------------------------
+
+KEGG_BRITE_PATHWAY_URL = "https://rest.kegg.jp/get/br:br08901/json"
+
+
+def parse_kegg_pathway_hierarchy(brite: dict) -> Dict[str, str]:
+    """
+    KEGG BRITE br08901 (pathway map hierarchy) JSON -> ``{'map#####': top-level category}``,
+    e.g. ``{'map00010': 'Metabolism', 'map04714': 'Organismal Systems'}``.
+    """
+    out: Dict[str, str] = {}
+
+    def _clean(name: str) -> str:
+        return re.sub(r"^\d{5}\s+", "", re.sub(r"<[^>]+>", "", str(name))).strip()
+
+    def _walk(node: dict, top: Optional[str]) -> None:
+        for child in node.get("children") or []:
+            name = str(child.get("name", ""))
+            leaf = re.match(r"^(\d{5})\s", name)
+            if leaf and not child.get("children"):
+                if top is not None:
+                    out[f"map{leaf.group(1)}"] = top
+            else:
+                _walk(child, top if top is not None else _clean(name))
+
+    _walk(brite, None)
+    return out
+
+
+def fetch_kegg_pathway_categories_cached(
+    cache_path: Optional[Union[str, Path]] = None,
+    timeout: int = 30,
+    retries: int = 3,
+    backoff: float = 1.0,
+) -> Dict[str, str]:
+    """
+    ``{'map#####': top-level BRITE category}`` from KEGG BRITE br08901, using the
+    cached copy (``kegg_pathway_categories.json``) when available. Returns {} when
+    KEGG cannot be reached (nothing is cached then).
+    """
+    cache = load_json_cache(cache_path)
+    if cache:
+        return cache
+    with requests.Session() as session:
+        session.headers.update({"User-Agent": "kegg-brite-lookup/1.0"})
+        for attempt in range(1, retries + 1):
+            try:
+                resp = session.get(KEGG_BRITE_PATHWAY_URL, timeout=timeout)
+                resp.raise_for_status()
+                categories = parse_kegg_pathway_hierarchy(resp.json())
+                if categories:
+                    save_json_cache(cache_path, categories)
+                return categories
+            except (requests.RequestException, ValueError) as exc:
+                if attempt == retries:
+                    log.warning(f"Failed to fetch KEGG pathway hierarchy (br08901) after {retries} attempts: {exc}")
+                    return {}
+                time.sleep(backoff * attempt)
+    return {}
+
+
+def drop_terms(
+    df: pd.DataFrame,
+    col: str,
+    name_col: Optional[str],
+    drop: Callable[[str], bool],
+    sep: str = ";",
+) -> Tuple[pd.DataFrame, set, int]:
+    """
+    Remove every term in ``col`` for which ``drop(term)`` is true, together with its
+    aligned name in ``name_col``. Cells left without terms become None.
+
+    Returns ``(df, removed_terms, removed_assignments)``.
+    """
+    removed: set = set()
+    n_assignments = 0
+    if col not in df.columns:
+        return df, removed, n_assignments
+    df = df.copy()
+    has_names = bool(name_col) and name_col in df.columns
+    new_ids, new_names = [], []
+    for ids_cell, names_cell in zip(df[col], df[name_col] if has_names else [None] * len(df)):
+        if not isinstance(ids_cell, str) or not ids_cell:
+            new_ids.append(ids_cell)
+            new_names.append(names_cell)
+            continue
+        ids = ids_cell.split(sep)
+        names = names_cell.split(sep) if isinstance(names_cell, str) else None
+        flags = [drop(t) for t in ids]
+        keep = [i for i, flagged in enumerate(flags) if not flagged]
+        dropped = [t for t, flagged in zip(ids, flags) if flagged]
+        removed.update(dropped)
+        n_assignments += len(dropped)
+        if not keep:
+            new_ids.append(None)
+            new_names.append(None)
+            continue
+        new_ids.append(sep.join(ids[i] for i in keep))
+        new_names.append(sep.join(names[i] for i in keep) if names and len(names) == len(ids) else names_cell)
+    df[col] = new_ids
+    if has_names:
+        df[name_col] = new_names
+    return df, removed, n_assignments
+
+
+def kegg_genome_support(
+    genome_df: pd.DataFrame,
+    ec_cols: Dict[str, str],
+    ko_cols: Dict[str, str],
+    cache_dir: Optional[Union[str, Path]] = None,
+    levels: Tuple[dict, ...] = KEGG_LEVELS,
+    delay: float = 0.2,
+    batch_size: int = 10,
+) -> Dict[str, set]:
+    """
+    ``{level column: term IDs}`` of every KEGG pathway / module / reaction linked (via
+    EC numbers and KO accessions) to at least one gene or protein in ``genome_df``,
+    the full tx/px annotation tables (all annotated genes, measured or not). IDs are
+    normalized as in ``add_kegg_link_column`` (``path:map#####``, ``M#####``, ``R#####``).
+    """
+    ec_cols = {c: d for c, d in (ec_cols or {}).items() if c in genome_df.columns}
+    ko_cols = {c: d for c, d in (ko_cols or {}).items() if c in genome_df.columns}
+    support: Dict[str, set] = {level["col"]: set() for level in levels}
+    if genome_df.empty or not (ec_cols or ko_cols):
+        return support
+    for level in levels:
+        linked = add_kegg_link_column(
+            genome_df, target=level["target"], out_col="_linked", ec_cols=ec_cols, ko_cols=ko_cols,
+            delay=delay, batch_size=batch_size, cache_dir=cache_dir,
+        )["_linked"]
+        support[level["col"]] = {t for cell in linked.dropna() for t in str(cell).split(";") if t}
+    return support
+
+
+def filter_kegg_annotations(
+    df: pd.DataFrame,
+    cache_dir: Optional[Union[str, Path]] = None,
+    exclude_categories=DEFAULT_EXCLUDED_KEGG_CATEGORIES,
+    levels: Tuple[dict, ...] = KEGG_LEVELS,
+) -> pd.DataFrame:
+    """
+    Remove KEGG pathway maps whose top-level KEGG BRITE br08901 category is in
+    ``exclude_categories`` (e.g. Human Diseases, Organismal Systems, Drug Development) from
+    ``kegg_pathway`` / ``kegg_pathway_name``. A metabolite links to every map that contains it,
+    so animal physiology and disease maps otherwise appear for any organism. Genome support
+    (both layers) is ``filter_by_genome_support``.
+
+    Logs how many terms (and feature assignments) were removed.
+    """
+    if isinstance(exclude_categories, str):
+        exclude_categories = [exclude_categories]
+    excluded = {str(c).strip().casefold() for c in (exclude_categories or [])}
+    pathway_level = next((lv for lv in levels if lv["target"] == "pathway"), None)
+    if not excluded:
+        log.info("KEGG category filter disabled (exclude_kegg_categories is empty).")
+    elif pathway_level and pathway_level["col"] in df.columns:
+        categories = fetch_kegg_pathway_categories_cached(
+            Path(cache_dir) / "kegg_pathway_categories.json" if cache_dir else None
+        )
+        if not categories:
+            log.warning("KEGG category filter skipped: the KEGG pathway hierarchy (br08901) is unavailable.")
+        else:
+            known = {c.casefold() for c in categories.values()}
+            unknown = sorted(c for c in exclude_categories if str(c).strip().casefold() not in known)
+            if unknown:
+                log.warning(f"exclude_kegg_categories not in KEGG BRITE br08901: {unknown}. "
+                            f"Known categories: {sorted(set(categories.values()))}")
+
+            def _excluded(term: str) -> bool:
+                m = _KEGG_PATHWAY_ID_RE.match(term.strip())
+                cat = categories.get(f"map{m.group(1)}") if m else None
+                return cat is not None and cat.casefold() in excluded
+
+            df, removed, n = drop_terms(df, pathway_level["col"], pathway_level["name_col"], _excluded)
+            log.info(f"KEGG category filter ({sorted(exclude_categories)}): removed {len(removed)} "
+                     f"pathway terms ({n} feature assignments).")
+    return df
+
+
+def filter_by_genome_support(df: pd.DataFrame, support: Dict[str, set], levels) -> pd.DataFrame:
+    """
+    Keep a term of each level (KEGG pathway/module/reaction, ModelSEED reaction, MetaCyc pathway,
+    SEED subsystem) only if at least one tx/px gene of the full annotation tables reaches it
+    (``support``: {level column: term IDs}, from ``kegg_genome_support`` and
+    ``modelseed_genome_support``). Removes, e.g., maps reached only through metabolites, such as
+    bacterial antibiotic biosynthesis in an alga.
+    """
+    for level in levels:
+        col = level["col"]
+        if col not in df.columns:
+            continue
+        supported = support.get(col, set())
+        df, removed, n = drop_terms(df, col, level["name_col"], lambda t, s=supported: t not in s)
+        log.info(f"Genome-support filter: {col}: removed {len(removed)} terms without a tx/px gene "
+                 f"({n} feature assignments); {len(supported)} terms supported by the genome.")
+    return df
+
+
+# -----------------------------------------------------------------------------
+# Gene Ontology: go-basic.obo download/parse and true-path propagation
+# -----------------------------------------------------------------------------
+
+GO_BASIC_OBO_URL = "http://purl.obolibrary.org/obo/go/go-basic.obo"
+GO_ROOT_TERMS = frozenset({"GO:0008150", "GO:0003674", "GO:0005575"})  # BP, MF, CC namespace roots
+_GO_ID_RE = re.compile(r"^GO:\d{7}$")
+
+
+def fetch_go_basic_obo(cache_dir: Union[str, Path], timeout: int = 120) -> Optional[Path]:
+    """Path to ``go-basic.obo`` in ``cache_dir``, downloading it once. None if unavailable."""
+    path = Path(cache_dir) / "go-basic.obo"
+    if path.is_file() and path.stat().st_size > 0:
+        log.info(f"Loading GO ontology from local cache: {path}")
+        return path
+    try:
+        resp = requests.get(GO_BASIC_OBO_URL, timeout=timeout, headers={"User-Agent": "go-basic-download/1.0"})
+        resp.raise_for_status()
+    except requests.RequestException as exc:
+        log.warning(f"Failed to download {GO_BASIC_OBO_URL}: {exc}")
+        return None
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".obo.part")
+    tmp.write_bytes(resp.content)
+    tmp.replace(path)
+    log.info(f"Saved GO ontology to {path}")
+    return path
+
+
+def parse_go_obo(path: Union[str, Path]) -> Dict[str, dict]:
+    """
+    Minimal OBO parser for GO ``[Term]`` stanzas.
+
+    Returns ``{'names': {id: name}, 'parents': {id: {is_a and part_of parents}},
+    'primary': {alt_id or obsolete id: current id}, 'obsolete': {ids}}``; obsolete
+    terms with a single ``replaced_by`` map to their replacement, the others are
+    listed in ``obsolete``.
+    """
+    names: Dict[str, str] = {}
+    parents: Dict[str, set] = {}
+    primary: Dict[str, str] = {}
+    obsolete: set = set()
+    term: Optional[dict] = None
+
+    def _flush(t: Optional[dict]) -> None:
+        if not t or "id" not in t:
+            return
+        tid = t["id"]
+        names[tid] = t.get("name", "")
+        parents[tid] = set(t.get("parents", ()))
+        for alt in t.get("alt", ()):
+            primary[alt] = tid
+        if t.get("obsolete"):
+            if len(t.get("replaced_by", ())) == 1:
+                primary[tid] = t["replaced_by"][0]
+            else:
+                obsolete.add(tid)
+
+    with open(path, encoding="utf-8") as fh:
+        for raw in fh:
+            line = raw.strip()
+            if line.startswith("["):
+                _flush(term)
+                term = {} if line == "[Term]" else None
+                continue
+            if term is None or ":" not in line:
+                continue
+            tag, value = (x.strip() for x in line.split(":", 1))
+            if tag == "id":
+                term["id"] = value
+            elif tag == "name":
+                term["name"] = value
+            elif tag == "alt_id":
+                term.setdefault("alt", []).append(value)
+            elif tag == "is_a":
+                term.setdefault("parents", []).append(value.split()[0])
+            elif tag == "relationship":
+                parts = value.split()
+                if len(parts) >= 2 and parts[0] == "part_of":
+                    term.setdefault("parents", []).append(parts[1])
+            elif tag == "is_obsolete":
+                term["obsolete"] = value == "true"
+            elif tag == "replaced_by":
+                term.setdefault("replaced_by", []).append(value.split()[0])
+    _flush(term)
+    return {"names": names, "parents": parents, "primary": primary, "obsolete": obsolete}
+
+
+def go_ancestors(term: str, parents: Dict[str, set], memo: Optional[Dict[str, frozenset]] = None) -> frozenset:
+    """Every ancestor of ``term`` over is_a and part_of (the term itself excluded)."""
+    if memo is not None and term in memo:
+        return memo[term]
+    seen: set = set()
+    stack = [term]
+    while stack:
+        for parent in parents.get(stack.pop(), ()):
+            if parent not in seen:
+                seen.add(parent)
+                stack.append(parent)
+    result = frozenset(seen)
+    if memo is not None:
+        memo[term] = result
+    return result
+
+
+def propagate_go_annotations(
+    df: pd.DataFrame,
+    go_cols: List[Tuple[str, Optional[str]]],
+    ontology: Dict[str, dict],
+    sep: str = ";;",
+) -> pd.DataFrame:
+    """
+    True-path rule: add every is_a / part_of ancestor to each feature's GO terms.
+
+    ``go_cols`` are ``(id_col, name_col)`` pairs (``annotation_types.go_term_columns``).
+    ID cells may be ';;'- or ','-separated; alternative and replaced (obsolete) IDs are
+    mapped to the current ID and obsolete IDs without a replacement are dropped (they
+    are no longer part of the ontology). The three namespace roots (GO:0008150,
+    GO:0003674, GO:0005575) are never kept. IDs are rewritten sorted and ';;'-joined, with names
+    from the ontology in the aligned name column (``<id_col>_name`` when the type has
+    no name column).
+    """
+    df = df.copy()
+    names, parents, primary = ontology["names"], ontology["parents"], ontology["primary"]
+    obsolete = ontology.get("obsolete", set())
+    memo: Dict[str, frozenset] = {}
+    for id_col, name_col in go_cols:
+        out_name_col = name_col or f"{id_col}_name"
+        name_cells = df[name_col] if name_col else pd.Series(None, index=df.index, dtype=object)
+        new_ids, new_names = [], []
+        n_before = n_after = n_features = 0
+        for ids_cell, names_cell in zip(df[id_col], name_cells):
+            tokens = [t.strip() for t in re.split(r";;|,", ids_cell)] if isinstance(ids_cell, str) else []
+            terms = [t for t in tokens if _GO_ID_RE.match(t)]
+            if not terms:
+                new_ids.append(ids_cell)
+                new_names.append(names_cell)
+                continue
+            given = names_cell.split(sep) if isinstance(names_cell, str) else []
+            original = dict(zip(terms, (n.strip() for n in given))) if len(given) == len(terms) else {}
+            expanded: set = set()
+            for t in terms:
+                current = primary.get(t, t)
+                if current in obsolete:
+                    continue
+                expanded.add(current)
+                expanded |= go_ancestors(current, parents, memo)
+            expanded -= GO_ROOT_TERMS
+            n_features += 1
+            n_before += len(set(terms))
+            n_after += len(expanded)
+            if not expanded:
+                new_ids.append(None)
+                new_names.append(None)
+                continue
+            ordered = sorted(expanded)
+            new_ids.append(sep.join(ordered))
+            new_names.append(sep.join((names.get(t) or original.get(t, "")).replace(sep, ",") for t in ordered))
+        df[id_col] = new_ids
+        df[out_name_col] = new_names
+        if n_features:
+            log.info(f"GO propagation ({id_col}): {n_features} features; mean GO terms per feature "
+                     f"{n_before / n_features:.1f} -> {n_after / n_features:.1f} (is_a + part_of ancestors, "
+                     "namespace roots excluded).")
+    return df
+
 
 # ===============================
 # Helper scripts for annotation caching
@@ -6037,53 +6486,6 @@ def link_data_across_datasets(
 
     return unified_data
 
-def _build_group_means(
-    data: pd.DataFrame,
-    metadata: pd.DataFrame,
-    sample_col: str,
-    group_col: str
-) -> pd.DataFrame:
-    """
-    Build a feature x group mean matrix from feature x sample data.
-    """
-    if sample_col not in metadata.columns:
-        raise ValueError(f"Column '{sample_col}' not found in metadata.")
-    if group_col not in metadata.columns:
-        raise ValueError(f"Column '{group_col}' not found in metadata.")
-
-    meta = metadata[[sample_col, group_col]].dropna().copy()
-    meta[sample_col] = meta[sample_col].astype(str)
-    meta[group_col] = meta[group_col].astype(str)
-
-    # Keep only metadata rows whose samples exist in data columns
-    available_samples = [c for c in data.columns if str(c) in set(meta[sample_col])]
-    if len(available_samples) == 0:
-        raise ValueError("No overlapping sample IDs between metadata and data columns.")
-
-    data_sub = data[[c for c in data.columns if str(c) in set(available_samples)]].copy()
-    meta_sub = meta[meta[sample_col].isin([str(c) for c in data_sub.columns])].copy()
-
-    group_to_samples = (
-        meta_sub.groupby(group_col)[sample_col]
-        .apply(lambda s: [x for x in s.tolist() if x in [str(c) for c in data_sub.columns]])
-    .to_dict()
-    )
-    group_to_samples = {g: s for g, s in group_to_samples.items() if len(s) > 0}
-
-    if len(group_to_samples) < 2:
-        raise ValueError(
-            f"Need at least 2 non-empty groups to compute LFC. Found groups: {list(group_to_samples.keys())}"
-        )
-
-    # Use string-indexed data columns for robust matching
-    data_sub.columns = data_sub.columns.astype(str)
-
-    group_means = pd.DataFrame(
-        {g: data_sub[samples].mean(axis=1) for g, samples in group_to_samples.items()},
-        index=data_sub.index
-    )
-    return group_means
-
 def integrate_data(
     datasets: list,
     overlap_only: bool = True,
@@ -6173,853 +6575,6 @@ def integrate_data(
     return integrated_data
 
 
-# def scale_data_lfc(
-#     data: pd.DataFrame,
-#     metadata: pd.DataFrame,
-#     dataset_name: str,
-#     output_filename: str,
-#     output_dir: str,
-#     group_col: str = "group",
-#     sample_col: str = "unique_group",
-# ) -> pd.DataFrame:
-#     """
-#     Per-dataset LFC scaling for the **condition_resolution** track.
-
-#     Transforms a raw feature x sample matrix into a feature x contrasts matrix
-#     by applying the following steps in order:
-
-#     1. **log2 transform** — ``log2(x + 1)``
-#     2. **Low-variance filter** — drop features with zero variance across all
-#        samples (prevents noise amplification).
-#     3. **Collapse replicates to per-condition medians** — group samples by
-#        condition label from ``metadata`` and compute the median per condition.
-#     4. **All-pairwise LFC** — for every unique pair of conditions (A, B),
-#        compute ``log2_median[A] − log2_median[B]``.  Each pair becomes one
-#        column named ``A_vs_B``.
-
-#     The result is written to disk and returned.
-
-#     Parameters
-#     ----------
-#     data : pd.DataFrame
-#         Raw feature x sample matrix (``replicate_filtered_data``).
-#     metadata : pd.DataFrame
-#         Sample metadata with at least ``sample_col`` and ``group_col`` columns.
-#     dataset_name : str
-#         Dataset name prefix (used for logging and feature-name prefixing).
-#     output_filename : str
-#         Output CSV filename (without extension).
-#     output_dir : str
-#         Directory to write the output file.
-#     group_col : str
-#         Metadata column containing condition/group labels.
-#     sample_col : str
-#         Metadata column containing sample identifiers matching data columns.
-
-#     Returns
-#     -------
-#     pd.DataFrame
-#         Feature x contrasts matrix.  Columns are contrast names of the form
-#         ``"groupA_vs_groupB"``.
-#     """
-#     # ── Step 1: log2 transform ────────────────────────────────────────────────
-#     log.info(f"  [{dataset_name}] Applying log2(x+1) transform...")
-#     log2_df = np.log2(data.astype(float) + 1)
-
-#     # ── Step 2: low-variance filter ───────────────────────────────────────────
-#     row_var = log2_df.var(axis=1)
-#     low_var_mask = row_var > 0.0
-#     n_dropped = (~low_var_mask).sum()
-#     if n_dropped:
-#         log.info(f"  [{dataset_name}] Dropped {n_dropped} zero-variance features after log2.")
-#     log2_df = log2_df.loc[low_var_mask]
-
-#     # ── Step 3: collapse replicates to per-condition medians ──────────────────
-#     if sample_col in metadata.columns:
-#         sample_to_group = metadata.set_index(sample_col)[group_col].to_dict()
-#     else:
-#         sample_to_group = metadata[group_col].to_dict()
-
-#     common_samples = [c for c in log2_df.columns if c in sample_to_group]
-#     if not common_samples:
-#         raise ValueError(
-#             f"Dataset '{dataset_name}': no overlap between data columns and "
-#             f"metadata '{sample_col}' values."
-#         )
-#     log2_df = log2_df[common_samples]
-
-#     condition_labels = pd.Series(
-#         [sample_to_group[s] for s in common_samples],
-#         index=common_samples,
-#         name=group_col,
-#     )
-#     condition_medians = log2_df.T.groupby(condition_labels).median().T  # features x conditions
-
-#     n_conditions = condition_medians.shape[1]
-#     log.info(
-#         f"  [{dataset_name}] Collapsed {len(common_samples)} samples → "
-#         f"{n_conditions} condition medians."
-#     )
-#     if n_conditions < 2:
-#         raise ValueError(
-#             f"Dataset '{dataset_name}': need at least 2 conditions for pairwise LFC, "
-#             f"found {n_conditions}: {condition_medians.columns.tolist()}"
-#         )
-
-#     # ── Step 4: all-pairwise LFC ──────────────────────────────────────────────
-#     pairs = list(combinations(condition_medians.columns.tolist(), 2))
-#     log.info(f"  [{dataset_name}] Computing {len(pairs)} pairwise LFC contrasts...")
-
-#     lfc_df = pd.DataFrame(index=condition_medians.index)
-#     for a, b in pairs:
-#         lfc_df[f"{a}_vs_{b}"] = condition_medians[a] - condition_medians[b]
-
-#     # Prefix feature names with dataset name
-#     if not lfc_df.index.astype(str).str.startswith(f"{dataset_name}_").all():
-#         lfc_df.index = [f"{dataset_name}_{idx}" for idx in lfc_df.index]
-
-#     log.info(
-#         f"  [{dataset_name}]: {lfc_df.shape[0]} features x {lfc_df.shape[1]} contrasts"
-#     )
-
-#     write_integration_file(lfc_df, output_dir, output_filename, indexing=True)
-#     return lfc_df
-
-
-def scale_data_moderated_lfc(
-    data: pd.DataFrame,
-    metadata: pd.DataFrame,
-    dataset_name: str,
-    output_filename: str,
-    output_dir: str,
-    group_col: str = "group",
-    sample_col: str = "unique_group",
-    min_reps_for_se: int = 2,
-) -> pd.DataFrame:
-    """
-    Per-dataset **moderated** LFC scaling for the **condition_resolution** track.
-
-    Applies the same log2 → group-median → pairwise-LFC pipeline as
-    ``scale_data_lfc()``, but then shrinks each LFC estimate toward zero using
-    an empirical-Bayes normal-means model (James–Stein / limma-style shrinkage).
-
-    **Shrinkage rationale**
-    For each pairwise contrast ``A_vs_B`` and each feature, the raw LFC is
-    ``d = log2_median[A] - log2_median[B]``.  The standard error of ``d`` is
-    estimated from the within-group variance of the log2-transformed replicates:
-
-    .. code-block:: text
-
-        SE²(d) = Var_A / n_A + Var_B / n_B
-
-    where ``Var_k`` is the sample variance of log2(x+1) values within group k
-    and ``n_k`` is the number of replicates.  Features with fewer than
-    ``min_reps_for_se`` replicates in either group fall back to the global
-    median SE for that contrast.
-
-    The posterior (shrunken) LFC is computed as:
-
-    .. code-block:: text
-
-        d_shrunk = d x (τ² / (τ² + SE²))
-
-    where ``τ²`` is the empirical prior variance estimated as
-    ``max(0, mean(d²) − mean(SE²))`` across all features for that contrast
-    (method-of-moments estimator of the signal variance).  When ``τ² ≈ 0``
-    (all LFCs are noise), estimates are shrunk to zero.  When ``τ² >> SE²``
-    (strong signal), estimates are barely shrunk.
-
-    Parameters
-    ----------
-    data : pd.DataFrame
-        Raw feature x sample matrix (``replicate_filtered_data``).
-    metadata : pd.DataFrame
-        Sample metadata with at least ``sample_col`` and ``group_col`` columns.
-    dataset_name : str
-        Dataset name prefix (used for logging and feature-name prefixing).
-    output_filename : str
-        Output CSV filename (without extension).
-    output_dir : str
-        Directory to write the output file.
-    group_col : str
-        Metadata column containing condition/group labels.
-    sample_col : str
-        Metadata column containing sample identifiers matching data columns.
-    min_reps_for_se : int, default 2
-        Minimum replicates required in a group to compute a per-feature SE.
-        Features/groups below this threshold use the global median SE for
-        that contrast instead.
-
-    Returns
-    -------
-    pd.DataFrame
-        Feature x contrasts matrix of shrunken LFC values.  Columns are
-        contrast names of the form ``"groupA_vs_groupB"``.
-    """
-    # ── Step 1: log2 transform ────────────────────────────────────────────────
-    log.info(f"  [{dataset_name}] Applying log2(x+1) transform...")
-    log2_df = np.log2(data.astype(float) + 1)
-
-    # ── Step 2: low-variance filter ───────────────────────────────────────────
-    row_var = log2_df.var(axis=1)
-    low_var_mask = row_var > 0.0
-    n_dropped = (~low_var_mask).sum()
-    if n_dropped:
-        log.info(f"  [{dataset_name}] Dropped {n_dropped} zero-variance features after log2.")
-    log2_df = log2_df.loc[low_var_mask]
-
-    # ── Step 3: build group → sample mapping ─────────────────────────────────
-    if sample_col in metadata.columns:
-        sample_to_group = metadata.set_index(sample_col)[group_col].to_dict()
-    else:
-        sample_to_group = metadata[group_col].to_dict()
-
-    common_samples = [c for c in log2_df.columns if c in sample_to_group]
-    if not common_samples:
-        raise ValueError(
-            f"Dataset '{dataset_name}': no overlap between data columns and "
-            f"metadata '{sample_col}' values."
-        )
-    log2_df = log2_df[common_samples]
-
-    condition_labels = pd.Series(
-        [sample_to_group[s] for s in common_samples],
-        index=common_samples,
-        name=group_col,
-    )
-
-    # Build per-group sample lists
-    group_to_samples: Dict[str, List[str]] = {}
-    for s, g in condition_labels.items():
-        group_to_samples.setdefault(g, []).append(s)
-
-    conditions = sorted(group_to_samples.keys())
-    n_conditions = len(conditions)
-    if n_conditions < 2:
-        raise ValueError(
-            f"Dataset '{dataset_name}': need at least 2 conditions for pairwise LFC, "
-            f"found {n_conditions}: {conditions}"
-        )
-
-    # ── Step 4: per-group log2 medians and within-group variances ────────────
-    log.info(
-        f"  [{dataset_name}] Computing per-group medians and within-group variances "
-        f"({n_conditions} conditions)..."
-    )
-    group_medians: Dict[str, pd.Series] = {}
-    group_vars: Dict[str, pd.Series] = {}
-    group_n: Dict[str, int] = {}
-
-    for g, samples in group_to_samples.items():
-        g_data = log2_df[samples]
-        group_medians[g] = g_data.median(axis=1)
-        group_vars[g] = g_data.var(axis=1, ddof=1).fillna(0.0)
-        group_n[g] = len(samples)
-
-    # ── Step 5: all-pairwise moderated LFC ───────────────────────────────────
-    pairs = list(combinations(conditions, 2))
-    log.info(
-        f"  [{dataset_name}] Computing {len(pairs)} moderated pairwise LFC contrasts..."
-    )
-
-    lfc_df = pd.DataFrame(index=log2_df.index)
-
-    for a, b in pairs:
-        contrast = f"{a}_vs_{b}"
-
-        # Raw LFC
-        raw_lfc = group_medians[a] - group_medians[b]
-
-        # Per-feature SE²: Var_A/n_A + Var_B/n_B
-        n_a, n_b = group_n[a], group_n[b]
-        se2: pd.Series
-
-        if n_a >= min_reps_for_se and n_b >= min_reps_for_se:
-            se2 = group_vars[a] / n_a + group_vars[b] / n_b
-        elif n_a >= min_reps_for_se:
-            se2 = group_vars[a] / n_a
-        elif n_b >= min_reps_for_se:
-            se2 = group_vars[b] / n_b
-        else:
-            # No replicates in either group — SE is undefined; use raw LFC
-            log.warning(
-                f"  [{dataset_name}] Contrast {contrast}: both groups have < "
-                f"{min_reps_for_se} replicates. Using raw LFC (no shrinkage)."
-            )
-            lfc_df[contrast] = raw_lfc
-            continue
-
-        # Replace any negative SE² (numerical noise) with 0
-        se2 = se2.clip(lower=0.0)
-
-        # Fall back to global median SE² for features with 0 variance
-        median_se2 = float(se2[se2 > 0].median()) if (se2 > 0).any() else 0.0
-        se2 = se2.where(se2 > 0, other=median_se2)
-
-        # Empirical prior variance τ² (method-of-moments)
-        # τ² = max(0, E[d²] − E[SE²])
-        mean_d2 = float((raw_lfc ** 2).mean())
-        mean_se2 = float(se2.mean())
-        tau2 = max(0.0, mean_d2 - mean_se2)
-
-        # Posterior shrinkage factor: τ² / (τ² + SE²)
-        if tau2 == 0.0:
-            # All signal is noise — shrink everything to zero
-            shrinkage = pd.Series(0.0, index=raw_lfc.index)
-        else:
-            shrinkage = tau2 / (tau2 + se2)
-
-        shrunken_lfc = raw_lfc * shrinkage
-
-        log.info(
-            f"    {contrast}: τ²={tau2:.4f}, mean SE²={mean_se2:.4f}, "
-            f"mean shrinkage={float(shrinkage.mean()):.3f}"
-        )
-        lfc_df[contrast] = shrunken_lfc
-
-    # ── Step 6: prefix feature names ─────────────────────────────────────────
-    if not lfc_df.index.astype(str).str.startswith(f"{dataset_name}_").all():
-        lfc_df.index = [f"{dataset_name}_{idx}" for idx in lfc_df.index]
-
-    log.info(
-        f"  [{dataset_name}]: {lfc_df.shape[0]} features x {lfc_df.shape[1]} contrasts "
-        "(moderated LFC)"
-    )
-
-    write_integration_file(lfc_df, output_dir, output_filename, indexing=True)
-    return lfc_df
-
-
-# ====================================
-# Data processing functions
-# ====================================
-
-def remove_uniform_percent_low_variance_features(data: pd.DataFrame, filter_percent: float) -> pd.DataFrame | None:
-    """
-    Remove a uniform percentage of features with the lowest variance.
-
-    Args:
-        data (pd.DataFrame): Feature matrix (features x samples).
-        filter_percent (float): Percentage of features to remove.
-
-    Returns:
-        pd.DataFrame or None: Filtered feature matrix, or None if variance is too low.
-    """
-
-    # Calculate variance for each row
-    row_variances = data.var(axis=1)
-    
-    # Check if the variance of variances is very low
-    if np.var(row_variances) < 0.001:
-        log.info("Low variance detected. Is data already autoscaled?")
-        return None
-    
-    # Determine the variance threshold
-    var_thresh = np.quantile(row_variances, filter_percent / 100)
-    
-    # Filter rows with variance below the threshold
-    feat_keep = row_variances >= var_thresh
-    filtered_df = data[feat_keep]
-
-    log.info(f"Started with {data.shape[0]} features; filtered out {filter_percent}% ({data.shape[0] - filtered_df.shape[0]}) to keep {filtered_df.shape[0]}.")
-
-    return filtered_df
-
-
-# def filter_data(
-#     data: pd.DataFrame,
-#     dataset_name: str,
-#     data_type: str,
-#     output_dir: str,
-#     output_filename: str,
-#     filter_method: str,
-#     filter_value: float,
-# ) -> pd.DataFrame:
-#     """
-#     Filter features from a dataset based on a minimum average obs value or proportion of samples with feature.
-
-#     Args:
-#         data (pd.DataFrame): Feature matrix (features x samples).
-#         dataset_name (str): Name of the dataset (used for output).
-#         data_type (str): Data type ('counts', 'abundance', etc.).
-#         output_dir (str): Output directory.
-#         filter_method (str): Filtering method ('minimum', 'proportion', or 'none').
-#         filter_value (float): Threshold value for filtering.
-
-#     Returns:
-#         pd.DataFrame: Filtered feature matrix.
-#     """
-
-#     # Filter data based on the specified method
-#     if filter_method == "minimum":
-#         row_means = data.mean(axis=1)
-#         log.info(f"Filtering out features with {filter_method} method in {dataset_name} that have an average {data_type} value less than {filter_value} across samples...")
-#         filtered_data = data[row_means >= filter_value]
-#         log.info(f"Started with {data.shape[0]} features; filtered out {data.shape[0] - filtered_data.shape[0]} to keep {filtered_data.shape[0]}.")
-#     elif filter_method == "proportion":
-#         log.info(f"Filtering out features with {filter_method} method in {dataset_name} that were observed in fewer than {filter_value}% samples...")
-#         global_min = data.values.min()
-#         min_count = (data <= global_min).sum(axis=1)
-#         min_proportion = min_count / data.shape[1]
-#         filtered_data = data[min_proportion < filter_value / 100]
-#         log.info(f"Started with {data.shape[0]} features; filtered out {data.shape[0] - filtered_data.shape[0]} to keep {filtered_data.shape[0]}.")
-#     elif filter_method == "none":
-#         log.info("Not filtering any features.")
-#         log.info(f"Keeping all {data.shape[0]} features.")
-#         filtered_data = data
-#     else:
-#         log.info(f"Invalid filter method '{filter_method}'. Please choose 'minimum', 'proportion', or 'none'.")
-#         return None
-
-#     log.info(f"Saving filtered data for {dataset_name}...")
-#     write_integration_file(filtered_data, output_dir, output_filename, indexing=True)
-#     return filtered_data
-
-# def devariance_data(
-#     data: pd.DataFrame,
-#     filter_value: float,
-#     dataset_name: str,
-#     output_filename: str,
-#     output_dir: str,
-#     devariance_mode: str = "none",
-# ) -> pd.DataFrame | None:
-#     """
-#     Remove low-variance features from a dataset using various strategies.
-
-#     Args:
-#         data (pd.DataFrame): Feature matrix (features x samples).
-#         filter_value (float): Uniform percent of features to remove.
-#         dataset_name (str): Name for output file.
-#         output_dir (str): Output directory.
-#         devariance_mode (str): Devariance method ('percent', 'none').
-
-#     Returns:
-#         pd.DataFrame or None: Filtered feature matrix, or None if variance is too low.
-#     """
-
-#     if devariance_mode == "percent":
-#         log.info(f"Removing {filter_value}% of features with the lowest variance in {dataset_name}...")
-#         data_filtered = remove_uniform_percent_low_variance_features(data=data, filter_percent=filter_value)
-#     elif devariance_mode == "none":
-#         log.info(f"\tNot removing any features based on variance in {dataset_name}. Retaining all {data.shape[0]} features.")
-#         log.info(f"Saving devarianced data for {dataset_name}...")
-#         data_filtered = data
-#     else:
-#         log.info(f"Invalid devariance mode '{devariance_mode}'. Please choose 'percent' or 'none'.")
-#         return None
-    
-#     log.info(f"Saving devarianced data for {dataset_name}...")
-#     write_integration_file(data_filtered, output_dir, output_filename, indexing=True)
-#     return data_filtered
-
-# def scale_data(
-#     df: pd.DataFrame,
-#     output_filename: str = None,
-#     output_dir: str = None,
-#     dataset_name: str = None,
-#     log2: bool = True,
-#     norm_method: str = "modified_zscore"
-# ) -> pd.DataFrame:
-#     """
-#     Normalize and scale feature matrix with multiple methods.
-    
-#     New norm_methods:
-#     - 'quantile': Force identical distributions across all features
-#     - 'rank_normal': Rank-based inverse normal transformation
-#     - 'vst': Variance stabilizing transformation + z-score
-#     - 'vsn': Variance Stabilizing Normalization
-#     """
-    
-#     if norm_method == "none":
-#         log.info("Not scaling data.")
-#         return df
-    
-#     # Convert to numeric
-#     df = df.apply(pd.to_numeric, errors='coerce')
-    
-#     # Quantile normalization (forces identical distribution)
-#     if norm_method == "quantile":
-#         log.info(f"Applying quantile normalization to {dataset_name}...")
-        
-#         # Get reference distribution (sorted values of all data)
-#         reference = np.sort(df.values.flatten())
-        
-#         # Apply to each column
-#         scaled_values = np.zeros_like(df.values)
-#         for j in range(df.shape[1]):
-#             ranks = rankdata(df.iloc[:, j], method='average')
-#             for i in range(df.shape[0]):
-#                 idx = int(ranks[i]) - 1
-#                 scaled_values[i, j] = reference[idx]
-        
-#         scaled_df = pd.DataFrame(scaled_values, index=df.index, columns=df.columns)
-    
-#     # Rank-based inverse normal transformation
-#     elif norm_method == "rank_normal":
-#         log.info(f"Applying rank-based inverse normal transformation to {dataset_name}...")
-        
-#         def transform_col(col):
-#             ranks = rankdata(col, method='average')
-#             quantiles = ranks / (len(ranks) + 1)
-#             return norm.ppf(quantiles)
-        
-#         scaled_df = df.apply(transform_col, axis=0)
-    
-#     # VST + z-score (good for count data)
-#     elif norm_method == "vst":
-#         log.info(f"Applying VST transformation to {dataset_name}...")
-#         vst_df = np.arcsinh(np.sqrt(df))
-#         scaled_df = vst_df.sub(vst_df.mean(axis=1), axis=0).div(vst_df.std(axis=1), axis=0)
-    
-#     # VSN - Variance Stabilizing Normalization
-#     elif norm_method == "vsn":
-#         log.info(f"Applying VSN transformation to {dataset_name}...")
-        
-#         # Convert to numpy array
-#         X = df.values.astype(float)
-        
-#         # VSN transformation function
-#         def _vsn_transform(x: np.ndarray, lam: float) -> np.ndarray:
-#             """Element-wise VSN transform: g_λ(x) = log2[(x + sqrt(x² + λ)) / 2]"""
-#             x = np.where(x < 0, 0.0, x)
-#             return np.log2((x + np.sqrt(x * x + lam)) / 2.0)
-        
-#         # Estimate lambda by minimizing variance of transformed data
-#         def _objective(lam_candidate: float) -> float:
-#             if lam_candidate <= 0:
-#                 return np.inf
-#             Y = _vsn_transform(X, lam_candidate)
-#             return np.nanvar(Y)
-        
-#         # Use scipy's bounded minimizer to find optimal lambda
-#         res = minimize_scalar(
-#             _objective,
-#             bounds=(1e-6, 1e6),
-#             method='bounded',
-#             options={'xatol': 1e-8}
-#         )
-        
-#         if not res.success:
-#             raise RuntimeError(
-#                 f"λ estimation failed for VSN: {res.message}. "
-#                 "Try a different normalization method."
-#             )
-        
-#         lam = res.x
-#         log.info(f"  Estimated λ = {lam:.6f} for VSN transformation")
-        
-#         # Apply transformation with estimated lambda
-#         Y = _vsn_transform(X, lam)
-#         scaled_df = pd.DataFrame(Y, index=df.index, columns=df.columns)
-    
-#     elif norm_method in ["zscore", "modified_zscore", "logfc_mean", "logfc_median", "logfc_geometric_mean"]:
-#         if log2 and norm_method not in ["logfc_mean", "logfc_median", "logfc_geometric_mean"]:
-#             df = np.log2(df + 1)
-#         if norm_method == "zscore":
-#             scaled_df = df.sub(df.mean(axis=1), axis=0).div(df.std(axis=1), axis=0)
-#         elif norm_method == "modified_zscore":
-#             med = df.median(axis=1)
-#             centered = df.sub(med, axis=0)
-#             mad = centered.abs().median(axis=1)
-#             scaled_df = centered.multiply(0.6745).div(mad, axis=0)
-#         elif norm_method == "logfc_mean":
-#             log.info(f"Scaling {dataset_name} data using log2 fold-change relative to mean...")
-#             df_pseudocount = df + 1
-#             log_values = np.log2(df_pseudocount)
-#             mean_log = log_values.mean(axis=1, skipna=True)
-#             scaled_df = log_values.subtract(mean_log, axis=0)
-#         elif norm_method == "logfc_median":
-#             log.info(f"Scaling {dataset_name} data using log2 fold-change relative to median...")
-#             df_pseudocount = df + 1
-#             log_values = np.log2(df_pseudocount)
-#             median_log = log_values.median(axis=1, skipna=True)
-#             scaled_df = log_values.subtract(median_log, axis=0)
-#         elif norm_method == "logfc_geometric_mean":
-#             log.info(f"Scaling {dataset_name} data using log2 fold-change relative to geometric mean...")
-#             df_pseudocount = df + 1
-#             geometric_means = df_pseudocount.apply(lambda row: gmean(row.dropna()), axis=1)
-#             scaled_df = np.log2(df_pseudocount.divide(geometric_means, axis=0))
-#         else:
-#             raise ValueError("Please select a valid norm_method: 'zscore', 'modified_zscore', 'logfc_mean', 'logfc_median', or 'logfc_geometric_mean'.")
-#     else:
-#         raise ValueError(f"Unknown norm_method: {norm_method}")
-
-#     # Ensure output is float, and replace NA/inf/-inf with 0
-#     scaled_df = scaled_df.replace([np.inf, -np.inf], np.nan).fillna(0).astype(float)
-
-#     if output_dir:
-#         log.info(f"Saving scaled data for {dataset_name}...")
-#         write_integration_file(scaled_df, output_dir, output_filename, indexing=True)
-
-#     return scaled_df
-
-# def remove_low_replicable_features(
-#     data: pd.DataFrame,
-#     metadata: pd.DataFrame,
-#     dataset_name: str,
-#     output_filename: str,
-#     output_dir: str,
-#     method: str = "variance",
-#     group_col: str = "group",
-#     threshold: float = 0.5,
-#     normalize: bool = True,
-#     normalization_scale: float = 1_000_000.0,
-#     min_replicates: int = 2,
-# ):
-#     """
-#     Remove features (rows) from `data` with high within-group variability
-#     across replicates.
-
-#     Variability is assessed on a column-normalized copy of `data` (each
-#     sample column scaled to sum to `normalization_scale`, e.g. CPM-style
-#     normalization) so that differences in sample magnitude/depth don't
-#     drive apparent within-group variability. The *original* (unnormalized)
-#     values are what get filtered and returned/written.
-
-#     Parameters
-#     ----------
-#     method : {"none", "variance"}
-#         - "none": no filtering, keep all features.
-#         - "variance": flag a feature if its within-group coefficient of
-#           variation (CV = std / mean) exceeds `threshold` in ANY group.
-#     normalize : bool
-#         If True (default), column-normalize samples before computing CV
-#         (recommended when samples differ in scale / depth). Filtering is
-#         still applied to the original `data`.
-#     normalization_scale : float
-#         Target sum for each sample column after normalization (default
-#         1,000,000; use 1.0 for fractional/proportion scale, 100.0 for %).
-#     min_replicates : int
-#         Minimum number of samples a group must have to be evaluated
-#         (groups with fewer are skipped / not used to flag features).
-#     """
-
-#     def _normalize_columns(df: pd.DataFrame, scale: float) -> pd.DataFrame:
-#         col_sums = df.sum(axis=0, skipna=True)
-#         col_sums_safe = col_sums.replace(0, np.nan)
-#         return df.divide(col_sums_safe, axis=1) * scale
-
-#     def _build_group_sample_map(meta: pd.DataFrame, cols: pd.Index) -> dict:
-#         groups = meta[group_col].unique()
-#         return {
-#             group: [
-#                 s for s in meta.loc[meta[group_col] == group, "unique_group"].tolist()
-#                 if s in cols
-#             ]
-#             for group in groups
-#         }
-
-#     if method == "none":
-#         log.info(
-#             f"\tNot removing any features based on replicability in {dataset_name}. "
-#             f"Retaining all {data.shape[0]} features."
-#         )
-#         replicable_data = data
-#         log.info(f"Saving replicable data for {dataset_name}...")
-#         write_integration_file(replicable_data, output_dir, output_filename, indexing=True)
-#         return replicable_data
-
-#     if method != "variance":
-#         raise ValueError(
-#             "Currently only 'variance' or 'none' methods are supported for "
-#             "removing low replicable features."
-#         )
-
-#     if group_col not in metadata.columns:
-#         raise ValueError(f"Column '{group_col}' not found in metadata.")
-
-#     log.info(
-#         f"Removing features with high within-group variability "
-#         f"(threshold={threshold}, normalize={normalize})..."
-#     )
-
-#     group_sample_map = _build_group_sample_map(metadata, data.columns)
-#     valid_groups = {k: v for k, v in group_sample_map.items() if len(v) >= min_replicates}
-
-#     if not valid_groups:
-#         log.info(
-#             f"No groups with sufficient replicates (>={min_replicates}) found. "
-#             f"Keeping all features."
-#         )
-#         replicable_data = data
-#     else:
-#         # Compute CV on normalized data so sample-level scale/depth
-#         # differences don't drive apparent within-group variance.
-#         stats_data = _normalize_columns(data, normalization_scale) if normalize else data
-
-#         keep_mask = pd.Series(True, index=data.index)
-
-#         for group, samples in valid_groups.items():
-#             group_data = stats_data[samples]
-#             group_mean = group_data.mean(axis=1, skipna=True)
-#             group_std = group_data.std(axis=1, skipna=True, ddof=1)
-#             group_mean_safe = group_mean.replace(0, np.nan)
-
-#             cv = (group_std / group_mean_safe).abs()
-#             high_var_in_group = cv > threshold
-
-#             keep_mask = keep_mask & (~high_var_in_group)
-
-#         replicable_data = data.loc[keep_mask]
-
-#     log.info(
-#         f"Started with {data.shape[0]} features; filtered out "
-#         f"{data.shape[0] - replicable_data.shape[0]} to keep {replicable_data.shape[0]}."
-#     )
-
-#     log.info(f"Saving replicable data for {dataset_name}...")
-#     write_integration_file(replicable_data, output_dir, output_filename, indexing=True)
-#     return replicable_data
-
-
-# def normalize_integrated_data(
-#     data: pd.DataFrame,
-#     method: str,
-#     metadata: pd.DataFrame,
-#     output_filename: str,
-#     output_dir: str,
-#     log2: bool = True,
-#     group_col: str = "group",
-#     sample_col: str = "unique_group",
-#     pseudocount: float = 1.0,
-#     lfc_pairs: list = None,
-# ) -> pd.DataFrame:
-#     """
-#     Normalize the integrated feature matrix (features x samples, all datasets combined)
-#     after integration.
-
-#     This is the post-integration normalization step that replaces the old per-dataset
-#     ``scale_data()`` step. It operates on the combined matrix so that all features
-#     are normalized on the same scale.
-
-#     Parameters
-#     ----------
-#     data : pd.DataFrame
-#         Integrated feature matrix (features x samples). Rows = features, columns = samples.
-#         Should be the replicate-filtered devarianced data concatenated across datasets.
-#     method : str
-#         Normalization method:
-#         - ``"lfc"``            : log2 fold-change of group medians vs. all-group median.
-#                                  Produces a features x contrasts matrix where each column
-#                                  is a pairwise group comparison (groupA_vs_groupB).
-#         - ``"vst"``            : variance-stabilizing transformation (arcsinh(sqrt(x))) + z-score.
-#         - ``"zscore"``         : log2(x+1) then z-score per sample (column-wise).
-#         - ``"modified_zscore"``: log2(x+1) then modified z-score (median-based) per sample.
-#         - ``"rank_normal"``    : rank-based inverse normal transformation per sample.
-#     metadata : pd.DataFrame
-#         Sample metadata. Required for ``"lfc"`` method (needs ``group_col`` and ``sample_col``).
-#         For other methods, pass the integrated metadata for reference.
-#     output_filename : str
-#         Output filename (without extension).
-#     output_dir : str
-#         Output directory.
-#     log2 : bool, default True
-#         Whether to log2-transform before scaling. Used by vst/zscore/modified_zscore methods.
-#         Ignored for lfc (which computes its own log2 ratios).
-#     group_col : str, default "group"
-#         Metadata column containing group labels. Used by ``"lfc"`` method.
-#     sample_col : str, default "unique_group"
-#         Metadata column containing sample identifiers matching data columns. Used by ``"lfc"``.
-#     pseudocount : float, default 1.0
-#         Pseudocount added before log2 transformation in lfc mode to avoid log(0).
-#     lfc_pairs : list of [str, str], optional
-#         Specific pairwise contrasts to compute for ``"lfc"`` method.
-#         Each element is [groupA, groupB] and the LFC is log2(median_A / median_B).
-#         If None, all pairwise combinations are computed.
-
-#     Returns
-#     -------
-#     pd.DataFrame
-#         Normalized feature matrix. For ``"lfc"``, columns are contrast names
-#         (e.g. ``"groupA_vs_groupB"``). For all other methods, columns are sample names.
-#     """
-#     valid_methods = {"lfc", "vst", "zscore", "modified_zscore", "rank_normal"}
-#     if method not in valid_methods:
-#         raise ValueError(f"method must be one of {valid_methods}, got '{method}'")
-
-#     log.info(f"Normalizing integrated data using method='{method}' ({data.shape[0]} features x {data.shape[1]} samples)...")
-
-#     if method == "lfc":
-#         # Build group medians from the integrated matrix
-#         if group_col not in metadata.columns:
-#             raise ValueError(f"group_col '{group_col}' not found in metadata columns: {metadata.columns.tolist()}")
-
-#         # Map sample → group
-#         if sample_col in metadata.columns:
-#             sample_to_group = metadata.set_index(sample_col)[group_col].to_dict()
-#         else:
-#             sample_to_group = metadata[group_col].to_dict()
-
-#         # Restrict to samples present in data
-#         common_samples = [s for s in data.columns if s in sample_to_group]
-#         if not common_samples:
-#             raise ValueError("No samples in data match the metadata index/sample_col.")
-
-#         data_common = data[common_samples]
-#         groups = sorted(set(sample_to_group[s] for s in common_samples))
-
-#         # Compute per-group medians (features x groups)
-#         group_medians = pd.DataFrame(index=data.index)
-#         for grp in groups:
-#             grp_samples = [s for s in common_samples if sample_to_group[s] == grp]
-#             if grp_samples:
-#                 group_medians[grp] = data_common[grp_samples].median(axis=1)
-
-#         # Determine contrasts
-#         if lfc_pairs is None:
-#             contrasts = list(combinations(groups, 2))
-#         else:
-#             contrasts = [tuple(p) for p in lfc_pairs]
-
-#         # Compute log2 fold-changes
-#         lfc_df = pd.DataFrame(index=data.index)
-#         for grp_a, grp_b in contrasts:
-#             col_name = f"{grp_a}_vs_{grp_b}"
-#             med_a = group_medians[grp_a] + pseudocount
-#             med_b = group_medians[grp_b] + pseudocount
-#             lfc_df[col_name] = np.log2(med_a / med_b)
-
-#         normalized = lfc_df
-#         log.info(f"LFC normalization complete: {normalized.shape[0]} features x {normalized.shape[1]} contrasts")
-
-#     else:
-#         # Sample-wise scaling methods
-#         df = data.copy().astype(float)
-
-#         if log2 and method in {"vst", "zscore", "modified_zscore"}:
-#             df = np.log2(df + 1)
-
-#         if method == "vst":
-#             # Variance-stabilizing transformation: arcsinh(sqrt(x)) then z-score per sample
-#             df = np.arcsinh(np.sqrt(df.clip(lower=0)))
-#             normalized = df.apply(lambda col: (col - col.mean()) / col.std() if col.std() > 0 else col, axis=0)
-
-#         elif method == "zscore":
-#             # Z-score per sample (column-wise)
-#             normalized = df.apply(lambda col: (col - col.mean()) / col.std() if col.std() > 0 else col, axis=0)
-
-#         elif method == "modified_zscore":
-#             # Modified z-score (median-based) per sample
-#             def _modified_zscore(col):
-#                 med = col.median()
-#                 mad = (col - med).abs().median()
-#                 if mad > 0:
-#                     return 0.6745 * (col - med) / mad
-#                 return col - med
-#             normalized = df.apply(_modified_zscore, axis=0)
-
-#         elif method == "rank_normal":
-#             # Rank-based inverse normal transformation per sample
-#             arr = quantile_transform(df.values, n_quantiles=min(df.shape[0], 1000),
-#                                      output_distribution='normal', random_state=0)
-#             normalized = pd.DataFrame(arr, index=df.index, columns=df.columns)
-
-#         log.info(f"{method} normalization complete: {normalized.shape[0]} features x {normalized.shape[1]} samples")
-
-#     write_integration_file(normalized, output_dir, output_filename, indexing=True)
-#     return normalized
-
-
 # ====================================
 # Plotting functions
 # ====================================
@@ -7106,137 +6661,6 @@ def plot_simple_pca(
     coord_df = pca_df[['unique_group', 'PCA1', 'PCA2']]
     print("PCA Sample Coordinates:")
     display(coord_df)
-
-def plot_pca(
-    data: Dict[str, pd.DataFrame],
-    metadata: pd.DataFrame,
-    metadata_variables: List[str],
-    output_dir: str = None,
-    output_filename: str = None,
-    dataset_name: str = None,
-    alpha: float = 0.75,
-    show_plot: bool = False,
-) -> Tuple[Dict[str, Dict[str, Path]], Dict[str, pd.DataFrame]]:
-    """
-    For each DataFrame in *data* (e.g. “linked”, “normalized”)
-    compute a 2-component PCA on the intersecting samples,
-    draw a seaborn plot for every *metadata_variable*, and
-    store the figure as a PDF.
-
-    Returns
-    -------
-    plot_paths : dict[data_type][metadata_variable] → Path to PDF
-    pca_frames : dict[data_type] → PCA-augmented DataFrame (used later for the grid)
-    """
-
-    plot_paths: Dict[str, Dict[str, Path]] = {}
-    pca_frames: Dict[str, pd.DataFrame] = {}
-
-    for d_type, df in data.items():
-        # match samples
-        df_samples = set(df.columns)
-        meta_samples = set(metadata["unique_group"])
-        common = list(df_samples & meta_samples)
-
-        if not common:
-            log.warning(f"No common samples for {d_type}; skipping.")
-            continue
-
-        # build PCA matrix
-        with pd.option_context('future.no_silent_downcasting', True):
-            X = (
-                df.T.loc[common]
-                .replace([np.inf, -np.inf], np.nan)
-                .infer_objects(copy=False)
-                .apply(pd.to_numeric, errors='coerce')
-                .fillna(0)
-            )
-
-        pca = PCA(n_components=2)
-        pcs = pca.fit_transform(X)
-        pca_df = pd.DataFrame(pcs, columns=["PCA1", "PCA2"], index=X.index)
-        pca_df = pca_df.reset_index().rename(columns={"index": "unique_group"})
-
-        # attach metadata columns (all of them - KD-plot can use any)
-        pca_df = pca_df.merge(metadata, on="unique_group", how="left")
-        pca_frames[d_type] = pca_df
-
-        # individual PDF plots
-        plot_paths[d_type] = {}
-        for meta_var in metadata_variables:
-            if meta_var == "group":
-                continue
-            fig, ax = plt.subplots(figsize=(6, 5))
-            title = f"{dataset_name} - {d_type} - {meta_var}"
-            _draw_pca(ax, pca_df, hue_col=meta_var, title=title, alpha=alpha)
-
-            pdf_path = f"{output_dir}/pca_of_{dataset_name}_{d_type}_by_{meta_var}.pdf"
-            fig.savefig(pdf_path, bbox_inches="tight")
-            plt.close(fig)
-
-            plot_paths[d_type][meta_var] = pdf_path
-
-    plot_pdf_grids(
-        pca_frames=pca_frames,
-        metadata_variables=metadata_variables,
-        output_dir=output_dir,
-        output_filename=output_filename,
-        alpha=alpha,
-        show_plot=show_plot,
-    )
-
-    return
-
-def plot_pdf_grids(
-    pca_frames: Dict[str, pd.DataFrame],
-    metadata_variables: List[str],
-    output_dir: str,
-    output_filename: str = None,
-    alpha: float = 0.75,
-    show_plot: bool = True,
-) -> Path:
-    """
-    Build a Matplotlib grid (rows = data types, columns = metadata variables)
-    from the PCA DataFrames created by :func:`plot_pca`.
-
-    If *show_plot* is True (default) the figure is displayed inline (Jupyter).
-    Returns the path to the grid PDF.
-    """
-    pdf_metadata_vars = metadata_variables.copy()
-    if "group" in pdf_metadata_vars:
-        pdf_metadata_vars.remove("group")
-    data_types = list(pca_frames.keys())
-    n_rows, n_cols = len(data_types), len(pdf_metadata_vars)
-
-    # create a figure with enough space for all sub-plots
-    fig, axes = plt.subplots(
-        nrows=n_rows,
-        ncols=n_cols,
-        figsize=(n_cols * 4, n_rows * 3.5),
-        constrained_layout=True,
-    )
-    # ensure a 2-D array even if n_rows == 1 or n_cols == 1
-    if n_rows == 1:
-        axes = axes[np.newaxis, :]
-    if n_cols == 1:
-        axes = axes[:, np.newaxis]
-
-    for i, d_type in enumerate(data_types):
-        pca_df = pca_frames[d_type]
-        for j, meta_var in enumerate(pdf_metadata_vars):
-            ax = axes[i, j]
-            if d_type == "linked":
-                d_type = "non-normalized"
-            title = f"{d_type} - {meta_var}"
-            _draw_pca(ax, pca_df, hue_col=meta_var, title=title, alpha=alpha)
-
-    grid_pdf = f"{output_dir}/{output_filename}"
-    fig.savefig(grid_pdf, format="pdf", bbox_inches="tight")
-    if show_plot:
-        plt.show()
-    plt.close(fig)
-
-    return
 
 def plot_simple_histogram(
     dataframe: pd.DataFrame,
@@ -7344,404 +6768,12 @@ def plot_data_variance_histogram(
     plt.show()
     plt.close()
 
-def plot_feature_abundance_by_metadata(
-    data: pd.DataFrame,
-    metadata: pd.DataFrame,
-    feature: str,
-    metadata_group: str | List[str],
-    output_dir: str = None,
-    save_plot: bool = False
-) -> None:
-    """
-    Plot the abundance of a single feature across metadata groups.
-
-    Args:
-        data (pd.DataFrame): Feature matrix (features x samples).
-        metadata (pd.DataFrame): Metadata DataFrame (samples x variables).
-        feature (str): Feature name to plot.
-        metadata_group (str or list of str): Metadata variable(s) to group by (can be one or two for color/shape).
-
-    Returns:
-        None
-
-    Example:
-        plot_feature_abundance_by_metadata(integrated_data, integrated_metadata, "tx_Pavir.8NG007100",  "location")
-    """
-
-    # Select the row data
-    if feature not in data.index:
-        raise ValueError(f"Feature '{feature}' not found in data.")
-    row_data = data.loc[feature]
-    
-    # Merge row data with metadata
-    linked_data = pd.merge(row_data.to_frame(name='abundance'), metadata, left_index=True, right_index=True)
-    linked_data.sort_values(by=metadata_group if isinstance(metadata_group, str) else metadata_group[0], inplace=True)
-    
-    # Check if metadata_group is a list
-    if isinstance(metadata_group, list) and len(metadata_group) == 2:
-        color_group, shape_group = metadata_group
-        linked_data['color_shape_group'] = linked_data[color_group].astype(str) + "_" + linked_data[shape_group].astype(str)
-        
-        plt.figure(figsize=(12, 8))
-        sns.violinplot(x='color_shape_group', y='abundance', data=linked_data, hue='color_shape_group', palette='viridis', legend=False)
-        sns.stripplot(x='color_shape_group', y='abundance', data=linked_data, color='k', alpha=0.5, jitter=True)
-        plt.xlabel(f'{color_group} and {shape_group}')
-        plt.ylabel('Z-scored abundance')
-        plt.title(f'Abundance of {feature} by {color_group} and {shape_group}')
-        plt.xticks(rotation=90)
-    else:
-        # Plot the data
-        plt.figure(figsize=(12, 8))
-        sns.violinplot(x=metadata_group, y='abundance', data=linked_data, hue=metadata_group, palette='viridis', legend=False)
-        sns.stripplot(x=metadata_group, y='abundance', data=linked_data, color='k', alpha=0.5, jitter=True)
-        plt.xlabel(metadata_group)
-        plt.ylabel('Z-scored abundance')
-        plt.title(f'Abundance of {feature} by {metadata_group}')
-        plt.xticks(rotation=90)
-
-    # Save before showing
-    if save_plot and output_dir:
-        output_subdir = f"{output_dir}/boxplots"
-        os.makedirs(output_subdir, exist_ok=True)
-        filename = f"abundance_of_{feature}_by_{metadata_group}.pdf"
-        log.info(f"Saving plot to {output_subdir}/{filename}")
-        plt.savefig(f"{output_subdir}/{filename}", bbox_inches='tight')
-    
-    # Show after saving
-    plt.show()
-    plt.close()
-    
-    return
-
-def plot_submodule_abundance_by_metadata(
-    data: pd.DataFrame,
-    metadata: pd.DataFrame,
-    node_table: pd.DataFrame,
-    submodule_name: str,
-    metadata_group: str | List[str],
-    output_dir: str = None,
-    save_plot: bool = False
-) -> None:
-    """
-    Plot the average abundance of all features in a network submodule across metadata groups.
-
-    Args:
-        data (pd.DataFrame): Feature matrix (features x samples).
-        metadata (pd.DataFrame): Metadata DataFrame (samples x variables).
-        node_table (pd.DataFrame): Network node table with 'submodule' column and feature names as index or in a column.
-        submodule_name (str): Name of the submodule to extract features from (matches values in 'submodule' column).
-        metadata_group (str or list of str): Metadata variable(s) to group by (can be one or two for color/shape).
-
-    Returns:
-        None
-
-    Example:
-        # Load network node table and plot a specific submodule
-        node_table = pd.read_csv("network_node_table.csv", index_col=0)
-        plot_submodule_abundance_by_metadata(
-            integrated_data, 
-            integrated_metadata, 
-            node_table,
-            "submodule_1", 
-            "location"
-        )
-    """
-
-    # Check if node_table has required 'submodule' column
-    if 'submodule' not in node_table.columns:
-        raise ValueError("Node table must contain a 'submodule' column")
-    
-    # Extract features for the specified submodule
-    # Try to get feature names from index first, then from a potential node_id/feature column
-    if node_table.index.name in ['node_id', 'feature_id', 'features'] or 'node_id' in str(node_table.index.name).lower():
-        # Feature names are in the index
-        submodule_mask = node_table['submodule'] == submodule_name
-        submodule_features = node_table.index[submodule_mask].tolist()
-    elif 'node_id' in node_table.columns:
-        # Feature names are in a 'node_id' column
-        submodule_mask = node_table['submodule'] == submodule_name
-        submodule_features = node_table.loc[submodule_mask, 'node_id'].tolist()
-    elif 'feature_id' in node_table.columns:
-        # Feature names are in a 'feature_id' column
-        submodule_mask = node_table['submodule'] == submodule_name
-        submodule_features = node_table.loc[submodule_mask, 'feature_id'].tolist()
-    else:
-        # Default to using the index
-        submodule_mask = node_table['submodule'] == submodule_name
-        submodule_features = node_table.index[submodule_mask].tolist()
-    
-    # Check if submodule exists
-    if submodule_name not in node_table['submodule'].values:
-        available_submodules = node_table['submodule'].unique().tolist()
-        raise ValueError(f"Submodule '{submodule_name}' not found in node table. Available submodules: {available_submodules}")
-    
-    # Check if any features were found
-    if not submodule_features:
-        raise ValueError(f"No features found for submodule '{submodule_name}' in node table")
-    
-    log.info(f"Found {len(submodule_features)} features in submodule '{submodule_name}'")
-    
-    # Filter features that are present in the data
-    available_features = [f for f in submodule_features if f in data.index]
-    
-    if not available_features:
-        raise ValueError(f"None of the submodule features found in data. Available features: {data.index.tolist()[:10]}...")
-    
-    if len(available_features) < len(submodule_features):
-        missing_features = set(submodule_features) - set(available_features)
-        log.info(f"Warning: {len(missing_features)} features from submodule not found in data")
-    
-    # Calculate mean abundance across all features in the submodule for each sample
-    submodule_data = data.loc[available_features]
-    mean_abundance = submodule_data.mean(axis=0)  # Mean across features for each sample
-    
-    # Merge mean abundance with metadata
-    linked_data = pd.merge(
-        mean_abundance.to_frame(name='mean_abundance'), 
-        metadata, 
-        left_index=True, 
-        right_index=True
-    )
-    linked_data.sort_values(by=metadata_group if isinstance(metadata_group, str) else metadata_group[0], inplace=True)
-
-    # Check if metadata_group is a list for two-variable grouping
-    if isinstance(metadata_group, list) and len(metadata_group) == 2:
-        color_group, shape_group = metadata_group
-        linked_data['color_shape_group'] = (
-            linked_data[color_group].astype(str) + "_" + linked_data[shape_group].astype(str)
-        )
-        
-        plt.figure(figsize=(10, 7))
-        sns.violinplot(
-            x='color_shape_group', 
-            y='mean_abundance', 
-            data=linked_data, 
-            hue='color_shape_group',
-            palette='viridis',
-            legend=False
-        )
-        sns.stripplot(
-            x='color_shape_group', 
-            y='mean_abundance', 
-            data=linked_data, 
-            color='k', 
-            alpha=0.5, 
-            jitter=True
-        )
-        plt.xlabel(f'{color_group} and {shape_group}')
-        plt.ylabel('Mean abundance (Z-scored)')
-        plt.title(f'Mean abundance of {submodule_name} ({len(available_features)} features) by {color_group} and {shape_group}')
-        plt.xticks(rotation=90)
-        plt.tight_layout()
-        
-        if save_plot and output_dir:
-            output_subdir = f"{output_dir}/boxplots"
-            os.makedirs(output_subdir, exist_ok=True)
-            filename = f"avg_abundance_of_{submodule_name}_nodes_by_{metadata_group}.pdf"
-            log.info(f"Saving plot to {output_subdir}/{filename}")
-            plt.savefig(f"{output_subdir}/{filename}")
-        
-        plt.show()
-    else:
-        # Single metadata variable
-        plt.figure(figsize=(10, 7))
-        sns.violinplot(
-            x=metadata_group, 
-            y='mean_abundance', 
-            data=linked_data, 
-            hue=metadata_group,
-            palette='viridis',
-            legend=False
-        )
-        sns.stripplot(
-            x=metadata_group, 
-            y='mean_abundance', 
-            data=linked_data, 
-            color='k', 
-            alpha=0.5, 
-            jitter=True
-        )
-        plt.xlabel(metadata_group)
-        plt.ylabel('Mean abundance (Z-scored)')
-        plt.title(f'Mean abundance of {submodule_name} ({len(available_features)} features) by {metadata_group}')
-        plt.xticks(rotation=90)
-        plt.tight_layout()
-        
-        if save_plot and output_dir:
-            output_subdir = f"{output_dir}/boxplots"
-            os.makedirs(output_subdir, exist_ok=True)
-            filename = f"avg_abundance_of_{submodule_name}_nodes_by_{metadata_group}.pdf"
-            log.info(f"Saving plot to {output_subdir}/{filename}")
-            plt.savefig(f"{output_subdir}/{filename}")
-        
-        plt.show()
-
-def plot_replicate_correlation(
-    data: pd.DataFrame,
-    metadata: pd.DataFrame,
-    min_val: float = 0.9,
-    max_val: float = 1.0,
-    method: str = "spearman",
-    output_dir: str = None,
-    dataset_name: str = None,
-    overwrite: bool = False
-) -> None:
-    """
-    Plot replicate correlation heatmaps for each group in the metadata.
-
-    Args:
-        data (pd.DataFrame): Feature matrix (features x samples).
-        metadata (pd.DataFrame): Metadata DataFrame.
-        min_val (float): Minimum value for colorbar.
-        max_val (float): Maximum value for colorbar.
-        method (str): Correlation method ('spearman', 'pearson', etc.).
-        output_dir (str, optional): Output directory for plots.
-        dataset_name (str, optional): Name for output file.
-        overwrite (bool): Overwrite existing plot if True.
-
-    Returns:
-        None
-    """
-    
-    # Check if plot already exists
-    filename = f"heatmap_of_replicate_correlation_for_{dataset_name}.pdf"
-    output_subdir = f"{output_dir}/plots"
-    os.makedirs(output_subdir, exist_ok=True)
-    output_plot = f"{output_subdir}/{filename}"
-    if os.path.exists(output_plot) and not overwrite:
-        log.info(f"Replicate heatmap plot already exists: {output_plot}. Not overwriting.")
-        return
-    
-    corr_matrix = data.corr(method=method)
-    corr_matrix.index.name = 'sample'
-
-    metadata_filtered = metadata[metadata.index.isin(corr_matrix.index)]
-    metadata_filtered = metadata_filtered.loc[corr_matrix.index] # Align metadata to correlation matrix before merging
-
-    merged_corr_data = corr_matrix.join(metadata_filtered, how='inner')
-    group_column = 'group'
-    
-    g = sns.FacetGrid(merged_corr_data, col=group_column, col_wrap=3, height=4)
-    cbar_ax = g.figure.add_axes([1, .3, .02, .4])
-    vmin = min_val
-    vmax = max_val
-
-    def plot_heatmap(data, **kwargs):
-        group = data[group_column].iloc[0]
-        samples_in_group = metadata_filtered[metadata_filtered[group_column] == group].index
-        subset_corr_matrix = corr_matrix.loc[samples_in_group, samples_in_group]
-        ax = sns.heatmap(subset_corr_matrix, annot=False, cmap='coolwarm', cbar_ax=cbar_ax, vmin=vmin, vmax=vmax, **kwargs)
-        ax.set_title(group)
-        ax.set_xlabel('')
-        ax.set_ylabel('')
-        ax.set_xticklabels([])
-        ax.set_yticklabels([])
-
-    g.map_dataframe(plot_heatmap)
-    g.figure.suptitle(f"{dataset_name} sample {method} replicate correlation", y=1.05)
-
-    # Save the plot if output_dir is specified
-    if output_dir:
-        log.info(f"Saving plot to {output_plot}")
-        g.figure.savefig(output_plot)
-        plt.close(g.figure)
-    else:
-        log.info("Not saving plot to disk.")
-    
-    return
-
-def plot_heatmap_with_dendrogram(
-    data: pd.DataFrame,
-    metadata: pd.DataFrame,
-    metadata_var: str,
-    corr_method: str = "pearson",
-    figure_size: tuple = (12, 8),
-    output_dir: str = None,
-    dataset_name: str = None,
-    overwrite: bool = False
-) -> None:
-    """
-    Plot a clustered heatmap with dendrogram colored by a metadata variable.
-
-    Args:
-        data (pd.DataFrame): Feature matrix.
-        metadata (pd.DataFrame): Metadata DataFrame.
-        metadata_var (str): Metadata column to color by.
-        corr_method (str): Correlation method.
-        figure_size (tuple): Figure size.
-        output_dir (str, optional): Output directory for plots.
-        dataset_name (str, optional): Name for output file.
-        overwrite (bool): Overwrite existing plot if True.
-
-    Returns:
-        None
-    """
-
-    # Check if plot already exists
-    filename = f"heatmap_of_grouped_metadata_for_{dataset_name}.pdf"
-    output_subdir = f"{output_dir}/plots"
-    os.makedirs(output_subdir, exist_ok=True)
-    output_plot = f"{output_subdir}/{filename}"
-    if os.path.exists(output_plot) and not overwrite:
-        log.info(f"Heatmap plot already exists: {output_plot}. Not overwriting.")
-        return
-
-    # Compute the correlation matrix
-    corr_matrix = data.corr(method=corr_method)
-    corr_matrix.index.name = 'sample'
-    
-    # Create a color palette for the specified metadata variable using viridis
-    unique_values = metadata[metadata_var].unique()
-    palette = sns.color_palette("viridis", len(unique_values))
-    lut = dict(zip(unique_values, palette))
-    col_colors = metadata[metadata_var].map(lut)
-    
-    # Create a clustermap without annotations and with column colors
-    g = sns.clustermap(corr_matrix, method='average', cmap='coolwarm', annot=False, figsize=figure_size, col_colors=col_colors)
-    
-    # Add metadata labels to the x and y axis
-    g.ax_heatmap.set_xticklabels(g.ax_heatmap.get_xticklabels(), rotation=90, fontsize=7)
-    g.ax_heatmap.set_yticklabels(g.ax_heatmap.get_yticklabels(), rotation=0, fontsize=7)
-    g.ax_heatmap.set_ylabel('')
-    
-    # Create a legend for the metadata variable
-    for value in unique_values:
-        g.ax_col_dendrogram.bar(0, 0, color=lut[value], label=f"{metadata_var}: {value}", linewidth=0)
-    
-    g.ax_col_dendrogram.legend(loc="center", ncol=3, bbox_to_anchor=(0.5, 1.1), bbox_transform=g.figure.transFigure)
-    g.figure.suptitle(f"{corr_method} correlation of {dataset_name} by {metadata_var}", y=1)
-
-    # Save the plot if output_dir is specified
-    if output_dir:
-        log.info(f"Saving plot to {output_plot}")
-        g.savefig(output_plot)
-        plt.close(g.figure)
-    else:
-        log.info("Not saving plot to disk.")
-
-    plt.show()
-    plt.close()
-
-
-
-
-
-import pandas as pd
-import numpy as np
-import matplotlib.pyplot as plt
-import seaborn as sns
-from scipy.stats import hypergeom
-from scipy.cluster.hierarchy import linkage
-from matplotlib.colors import Normalize, TwoSlopeNorm
-from matplotlib import cm
-import matplotlib.patheffects as pe
-import pathlib
-
 # ==========================================
-# 1. DATA PIPELINE
+# Annotation coverage
 # ==========================================
 
-ANNOTATION_COVERAGE_COLS = ("modelseed_pathway", "kegg_pathway", "kegg_module", "kegg_reaction")
+ANNOTATION_COVERAGE_COLS = ("kegg_pathway", "kegg_module", "kegg_reaction",
+                            "modelseed_reaction", "metacyc_pathway", "seed_subsystem")
 
 
 def log_annotation_coverage(
@@ -7754,7 +6786,6 @@ def log_annotation_coverage(
     Log, for each data type (feature-ID prefix: tx, mx, px, ...), how many and
     what fraction of features have at least one term in each annotation column.
 
-    ``NOPATHWAY_*`` ModelSEED placeholders are not counted as annotations.
     ``df`` is indexed by feature ID or has a ``feature_id`` column. Returns
     the coverage table (rows = columns checked, cells = "n (pct%)").
     """
@@ -7770,10 +6801,7 @@ def log_annotation_coverage(
     def _has_term(cell) -> bool:
         if cell is None or (not isinstance(cell, str) and pd.isna(cell)):
             return False
-        return any(
-            t.strip() and t.strip() != missing_token and not t.strip().startswith("NOPATHWAY_")
-            for t in str(cell).split(";")
-        )
+        return any(t.strip() and t.strip() != missing_token for t in str(cell).split(";"))
 
     table = pd.DataFrame(index=cols, columns=[f"{p} (n={n})" for p, n in totals.items()], dtype=object)
     for col in cols:
@@ -7782,837 +6810,7 @@ def log_annotation_coverage(
             k = int(annotated.get(p, 0))
             table.loc[col, f"{p} (n={n})"] = f"{k} ({100 * k / n:.1f}%)" if n else "0 (0.0%)"
 
-    log.info(f"{title} (features with >=1 term; NOPATHWAY_ placeholders not counted):")
+    log.info(f"{title} (features with >=1 term):")
     for line in table.to_string().splitlines():
         log.info(f"  {line}")
     return table
-
-
-def get_term_names(node_table, pathway_col, terms, sep=';'):
-    """
-    Return {term_id: descriptive name} for the given terms ('' when unknown).
-
-    Names come from the parallel ``<pathway_col>_name`` column (e.g.
-    kegg_module -> kegg_module_name), aligned by position. For KEGG levels
-    with no name column, names are fetched from the KEGG ``list`` API.
-    Columns without a name column (e.g. modelseed_pathway, whose IDs already
-    read "rn00230 (Purine metabolism)") get no extra names.
-    """
-    terms = list(dict.fromkeys(terms))
-    names = {}
-    name_col = f"{pathway_col}_name"
-    if name_col in node_table.columns:
-        pairs = node_table[[pathway_col, name_col]].dropna().astype(str)
-        for ids, nms in zip(pairs[pathway_col], pairs[name_col]):
-            id_list, name_list = ids.split(sep), nms.split(sep)
-            if len(id_list) != len(name_list):
-                continue
-            for i, n in zip(id_list, name_list):
-                i, n = i.strip(), n.strip()
-                if i and n and n != 'Unassigned':
-                    names.setdefault(i, n)
-    else:
-        level = next((lv for lv in KEGG_LEVELS if lv["col"] == pathway_col), None)
-        if level is not None:
-            kegg_names = fetch_kegg_list_cached(level["target"])
-            names = {t: kegg_names.get(_strip_kegg_prefix(t), "") for t in terms}
-    return {t: names.get(t, "") for t in terms}
-
-
-def get_term_labels(node_table, pathway_col, terms, sep=';', max_name_len=None):
-    """Return {term_id: "term_id (name)"}; terms with no known name are left as-is."""
-    labels = {}
-    for t, n in get_term_names(node_table, pathway_col, terms, sep=sep).items():
-        if n and max_name_len and len(n) > max_name_len:
-            n = n[: max_name_len - 1].rstrip() + "…"
-        labels[t] = f"{t} ({n})" if n else t
-    return labels
-
-
-def prepare_universe(node_table, pathway_col, group_col, pe_cfg, missing_token='Unassigned'):
-    df = node_table[[group_col, pathway_col]].copy()
-
-    df[pathway_col] = df[pathway_col].fillna(missing_token).astype(str)
-    df[pathway_col] = df[pathway_col].str.split(';')
-    exploded = df.explode(pathway_col)
-    exploded[pathway_col] = exploded[pathway_col].str.strip()
-
-    exploded = exploded[
-        (exploded[pathway_col].notna()) & (exploded[pathway_col] != "")
-    ].rename(columns={pathway_col: "pathway", group_col: "group"})
-
-    if pe_cfg.get('exclude_nopathway'):
-        exploded = exploded[~exploded['pathway'].str.startswith("NOPATHWAY_")]
-
-    if pe_cfg.get('exclude_global_maps'):
-        # KEGG global/overview maps (map011xx/map012xx, e.g. map01100 "Metabolic
-        # pathways") contain most of metabolism and swamp the test. Only affects
-        # kegg_pathway values; module/reaction/ModelSEED IDs never match.
-        exploded = exploded[~exploded['pathway'].str.match(KEGG_GLOBAL_MAP_RE)]
-
-    is_missing = (exploded['pathway'] == missing_token).to_numpy()
-
-    if pe_cfg.get('bipartite_only'):
-        exploded['dtype'] = exploded.index.astype(str).str.split('_').str[0]
-        total_dtypes = node_table.index.astype(str).str.split('_').str[0].nunique()
-        real = exploded.loc[~is_missing]
-        counts = real.groupby('pathway')['dtype'].nunique()
-        keep_pathways = counts[counts >= total_dtypes].index
-        keep_mask = exploded['pathway'].isin(keep_pathways).to_numpy() | is_missing
-        exploded = exploded[keep_mask]
-        is_missing = (exploded['pathway'] == missing_token).to_numpy()
-
-    real = exploded.loc[~is_missing]
-    p_counts = real['pathway'].value_counts()
-    keep_pathways = p_counts[p_counts >= pe_cfg['min_features_per_pathway']].index
-    keep_mask = exploded['pathway'].isin(keep_pathways).to_numpy() | is_missing
-    exploded = exploded[keep_mask]
-
-    node_dedup = node_table[~node_table.index.duplicated(keep='first')]
-    g_counts = node_dedup[group_col].value_counts()
-    keep_groups = g_counts[g_counts >= pe_cfg['min_features_per_group']].index
-
-    if pe_cfg.get('bipartite_only'):
-        # Same rule for data-driven groups (rows): keep only groups whose members
-        # span every data type. Counted over all group members in the node table,
-        # annotated or not, matching the min_features_per_group basis.
-        node_dtypes = node_dedup.index.astype(str).str.split('_').str[0]
-        total_dtypes = node_dtypes.nunique()
-        g_dtypes = pd.Series(node_dtypes, index=node_dedup.index).groupby(node_dedup[group_col]).nunique()
-        multi_dtype_groups = g_dtypes[g_dtypes >= total_dtypes].index
-        keep_groups = keep_groups.intersection(multi_dtype_groups)
-
-    exploded = exploded[exploded['group'].isin(keep_groups)]
-
-    return exploded
-
-def compute_enrichment_matrix(exploded, alpha=0.05, fdr_method='fdr_bh', missing_token='Unassigned',
-                              background='annotated', exclude_groups=None):
-    """One-sided hypergeometric enrichment of every pathway in every group (BH-corrected).
-
-    ``background``:
-      * ``'annotated'`` (default, standard practice) -- the universe is the grouped features
-        with at least one annotation of this type; group sizes count annotated members only.
-        Unannotated features carry no information about a term and would otherwise dilute
-        or inflate enrichment depending on annotation coverage per group.
-      * ``'all'`` -- every grouped feature, annotated or not.
-    ``exclude_groups`` (e.g. HDBSCAN ``noise``) stay in the universe but are not tested.
-    """
-    is_annotated = exploded['pathway'] != missing_token
-    universe = exploded[is_annotated] if background == 'annotated' else exploded
-    M = universe.index.nunique()
-    N = universe.index.to_series().groupby(universe['group']).nunique()
-    if exclude_groups:
-        N = N.drop([g for g in exclude_groups if g in N.index])
-
-    # Unassigned is never a tested term
-    testable = exploded[is_annotated & exploded['group'].isin(N.index)]
-    overlap_mat = pd.crosstab(testable['pathway'], testable['group'])
-    overlap_mat = overlap_mat.reindex(columns=N.index, fill_value=0)
-
-    n = testable.index.to_series().groupby(testable['pathway']).nunique().reindex(overlap_mat.index)
-    N_aligned = N.reindex(overlap_mat.columns)
-
-    overlap_vals = overlap_mat.values.ravel()          # shape: (P*G,)
-    testable_mask = overlap_vals > 0
-
-    pvals_flat = np.ones(len(overlap_vals), dtype=float)
-    if testable_mask.any():
-        pathway_idx = np.repeat(np.arange(len(overlap_mat.index)), len(overlap_mat.columns))
-        group_idx   = np.tile(np.arange(len(overlap_mat.columns)), len(overlap_mat.index))
-        pathways_arr = overlap_mat.index.to_numpy()
-        groups_arr   = overlap_mat.columns.to_numpy()
-        for flat_i in np.where(testable_mask)[0]:
-            p = pathways_arr[pathway_idx[flat_i]]
-            g = groups_arr[group_idx[flat_i]]
-            k = overlap_vals[flat_i]
-            pvals_flat[flat_i] = hypergeom.sf(k - 1, M, n[p], N_aligned[g])
-    pval_df = pd.DataFrame(
-        pvals_flat.reshape(overlap_mat.shape),
-        index=overlap_mat.index, columns=overlap_mat.columns,
-    )
-    # FDR correction over overlapping pairs only; non-overlapping pairs keep padj=1.0.
-    padj_flat = np.ones(len(overlap_vals), dtype=float)
-    if testable_mask.any():
-        _, padj_tested, _, _ = multipletests(
-            pvals_flat[testable_mask], alpha=alpha, method=fdr_method
-        )
-        padj_flat[testable_mask] = padj_tested
-    padj_df = pd.DataFrame(
-        padj_flat.reshape(overlap_mat.shape),
-        index=overlap_mat.index, columns=overlap_mat.columns,
-    )
-
-    expected = np.outer(n.values, N_aligned.values) / M
-    fold_df = pd.DataFrame(overlap_mat.values / expected, index=overlap_mat.index, columns=overlap_mat.columns)
-
-    return overlap_mat, fold_df, pval_df, padj_df
-
-def get_trend_values(abundance_df, mapping_df, group_col, metadata_df, sort_by, collapse_by, agg='median'):
-    """
-    Share of each group's/pathway's summed abundance falling in each metadata category.
-
-    For each label in ``mapping_df[group_col]`` (index = feature ID) and each data
-    type (feature-ID prefix: tx, mx, ...):
-      1. sum the linear-scale abundance (``abundance_df``: features x samples) of
-         the label's member features in every sample;
-      2. pool samples by ``collapse_by`` with ``agg`` ("median" | "mean") over
-         replicates (no pooling when ``collapse_by`` is empty: one column per sample);
-      3. divide by the row total, giving each category's share (rows sum to 1).
-    Shares are then averaged across the data types the label contains, so each
-    data type counts equally regardless of its units. Columns are ordered by
-    ``sort_by``. Labels with no measured members get NaN.
-    """
-    meta = metadata_df.reindex(abundance_df.columns) if metadata_df is not None else None
-    if collapse_by:
-        if meta is None or collapse_by not in meta.columns or meta[collapse_by].isna().all():
-            raise ValueError(
-                f"Cannot pool samples by '{collapse_by}': metadata_df.index has no overlap with "
-                f"abundance_df.columns (e.g. {list(abundance_df.columns[:3])} vs "
-                f"{list(metadata_df.index[:3]) if metadata_df is not None else []})"
-            )
-
-    members = (
-        mapping_df[[group_col]].rename_axis('feature').reset_index()
-        .dropna().drop_duplicates()
-    )
-    members = members[members['feature'].isin(abundance_df.index)]
-    members['dtype'] = members['feature'].astype(str).str.split('_').str[0]
-
-    shares = []
-    for _, m in members.groupby('dtype'):
-        summed = abundance_df.loc[m['feature']].set_axis(m[group_col].to_numpy()).groupby(level=0).sum()
-        if collapse_by:
-            summed = summed.T.groupby(meta[collapse_by]).agg(agg).T
-        shares.append(summed.div(summed.sum(axis=1).replace(0, np.nan), axis=0))
-
-    labels = mapping_df[group_col].dropna().unique()
-    if not shares:
-        return pd.DataFrame(index=labels, dtype=float)
-    out = pd.concat(shares).groupby(level=0).mean()
-
-    if sort_by and meta is not None and sort_by in meta.columns:
-        key = meta[sort_by]
-        if collapse_by:
-            key = meta.groupby(collapse_by)[sort_by].first()
-        order = key.reindex(out.columns).sort_values(kind='stable').index
-        out = out.reindex(columns=order)
-
-    return out.reindex(labels)
-
-# ==========================================
-# 2. VISUAL ENGINE
-# ==========================================
-
-def _compute_fixed_layout(n_rows, n_cols, row_dtype_cnt, col_dtype_cnt, row_trends, col_trends,
-                           square_cells=False):
-    
-    DENDRO_W_IN = 1.5            # row dendrogram width / col dendrogram height
-    COMPOSITION_UNIT_IN = 0.18   # width/height per dtype column in the composition strip
-    TREND_UNIT_IN = 0.25         # width/height per metadata category in a trend track
-    TREND_PAD_IN = 0.25          # extra room for trend-track title/labels
-    HEATMAP_PER_COL_IN = 0.1
-    HEATMAP_PER_ROW_IN = 0.1
-    MIN_HEATMAP_W_IN = 1.0
-    MIN_HEATMAP_H_IN = 6.0
-    LABEL_MARGIN_W_IN = 3.0      # room for heatmap y-tick labels + cbar
-    LABEL_MARGIN_H_IN = 2.0      # room for heatmap x-tick labels + title
-    
-    n_row_dtypes = max(row_dtype_cnt.shape[1], 1) if row_dtype_cnt is not None else 1
-    n_col_dtypes = max(col_dtype_cnt.shape[1], 1) if col_dtype_cnt is not None else 1
-    n_row_trend_cats = row_trends.shape[1] if row_trends is not None and not row_trends.empty else 0
-    n_col_trend_cats = col_trends.shape[1] if col_trends is not None and not col_trends.empty else 0
-
-    heatmap_h_in = max(MIN_HEATMAP_H_IN, n_rows * HEATMAP_PER_ROW_IN)
-    if square_cells:
-        # Force each cell to be square: derive width from height-per-row
-        cell_in = heatmap_h_in / n_rows
-        heatmap_w_in = cell_in * n_cols
-    else:
-        heatmap_w_in = max(MIN_HEATMAP_W_IN, n_cols * HEATMAP_PER_COL_IN)
-
-    dendro_w_in = DENDRO_W_IN
-    dendro_h_in = DENDRO_W_IN
-    colors_w_in = COMPOSITION_UNIT_IN * n_row_dtypes
-    colors_h_in = COMPOSITION_UNIT_IN * n_col_dtypes
-    row_trend_w_in = (TREND_UNIT_IN * n_row_trend_cats + TREND_PAD_IN) if n_row_trend_cats else 0.0
-    col_trend_h_in = (TREND_UNIT_IN * n_col_trend_cats + TREND_PAD_IN) if n_col_trend_cats else 0.0
-
-    fig_w_in = dendro_w_in + colors_w_in + heatmap_w_in + row_trend_w_in + LABEL_MARGIN_W_IN
-    fig_h_in = dendro_h_in + colors_h_in + heatmap_h_in + col_trend_h_in + LABEL_MARGIN_H_IN
-
-    return {
-        "figsize": (fig_w_in, fig_h_in),
-        "dendrogram_ratio": (dendro_w_in / fig_w_in, dendro_h_in / fig_h_in),
-        "colors_ratio": (colors_w_in / fig_w_in, colors_h_in / fig_h_in),
-        "row_trend_frac_w": row_trend_w_in / fig_w_in,
-        "col_trend_frac_h": col_trend_h_in / fig_h_in,
-    }
-
-def _get_dtype_composition(exploded, id_col, id_order):
-    df = exploded.copy()
-    df['dtype'] = df.index.astype(str).str.split('_').str[0]
-
-    feat_col = exploded.index.name or "feature_id"
-    df = df.reset_index(names=feat_col)
-
-    counts = df.groupby([id_col, 'dtype'])[feat_col].nunique().unstack(fill_value=0)
-    counts = counts.reindex(index=id_order, fill_value=0)
-
-    prefixes = sorted(counts.columns)
-    cmap = plt.get_cmap("Greys")
-    colors, norms = pd.DataFrame(index=counts.index), pd.DataFrame(index=counts.index)
-    for dtype in prefixes:
-        vals = counts[dtype].values.astype(float)
-        vmax = vals.max() if vals.max() > 0 else 1.0
-        normed = vals / vmax
-        colors[dtype] = [cm.colors.to_hex(cmap(v)) if v > 0 else "#ffffff" for v in normed]
-        norms[dtype] = normed
-    return colors, counts, norms
-
-def _annotate_dtype_counts(g, counts_df, norm_df, order, axis='row'):
-    ax = g.ax_row_colors if axis == 'row' else g.ax_col_colors
-    if ax is None: return
-    dtypes = list(counts_df.columns)
-    for pos, id_ in enumerate(order):
-        if id_ not in counts_df.index: continue
-        for level, dtype in enumerate(dtypes):
-            val = int(counts_df.loc[id_, dtype])
-            if val == 0: continue
-            txt_color = "white" if norm_df.loc[id_, dtype] > 0.5 else "black"
-            x, y = (level, pos) if axis == 'row' else (pos, level)
-            ax.text(x + 0.5, y + 0.5, str(val), ha="center", va="center", fontsize=6, color=txt_color)
-
-    # Dtype column-name ticks centred on each cell — seaborn uses pcolormesh so
-    # cell centres are at 0.5, 1.5, ... in data coordinates.
-    if axis == 'row':
-        ax.set_xticks(np.arange(len(dtypes)) + 0.5)
-        ax.set_xticklabels(dtypes, rotation=90, fontsize=5)
-        ax.xaxis.tick_top()
-        ax.set_yticks([])
-        ax.set_ylabel("")
-    else:
-        ax.set_yticks(np.arange(len(dtypes)) + 0.5)
-        ax.set_yticklabels(dtypes, fontsize=5)
-        ax.set_xticks([])
-        ax.set_xlabel("")
-
-def _measure_ticklabel_right_edge(ax):
-    fig = ax.figure
-    fig.canvas.draw()
-    renderer = fig.canvas.get_renderer()
-    extents = [t.get_window_extent(renderer=renderer) for t in ax.get_yticklabels() if t.get_text()]
-    if not extents: return ax.get_position().x1
-    return fig.transFigure.inverted().transform((max(e.x1 for e in extents), 0))[0]
-
-def _measure_ticklabel_bottom_edge(ax):
-    fig = ax.figure
-    fig.canvas.draw()
-    renderer = fig.canvas.get_renderer()
-    extents = [t.get_window_extent(renderer=renderer) for t in ax.get_xticklabels() if t.get_text()]
-    if not extents: return ax.get_position().y0
-    return fig.transFigure.inverted().transform((0, min(e.y0 for e in extents)))[1]
-
-def _values_to_rgba_share(value_mat, cmap='Purples'):
-    """Convert a matrix of shares (0-1) to RGBA on a sequential scale from 0 to the track maximum.
-
-    NaN cells are fully transparent.
-    """
-    if value_mat.size == 0 or np.all(np.isnan(value_mat)):
-        rgba = np.zeros((*value_mat.shape, 4))
-        return rgba
-    vmax = max(np.nanmax(value_mat), 1e-9)
-    norm = Normalize(vmin=0.0, vmax=vmax)
-    rgba = cm.get_cmap(cmap)(norm(np.nan_to_num(value_mat, nan=0.0)))
-    rgba[np.isnan(value_mat), 3] = 0.0
-    return rgba
-
-def _overlay_significance(g, pval_df, row_order, col_order, alpha_stars={0.001: "***", 0.01: "**", 0.05: "*"}):
-    ax = g.ax_heatmap
-    stroke = [pe.withStroke(linewidth=1.5, foreground="black")]
-    for i, r_lab in enumerate(row_order):
-        for j, c_lab in enumerate(col_order):
-            try:
-                val = pval_df.loc[r_lab, c_lab]
-            except KeyError:
-                continue
-            for thresh, stars in sorted(alpha_stars.items()):
-                if val < thresh:
-                    ax.text(j + 0.5, i + 0.7, stars, ha="center", va="center",
-                            color="white", fontsize=8, fontweight="bold", path_effects=stroke)
-                    break
-
-def _add_trend_track(g, rgba, value_mat, category_labels, tick_labels,
-                     axis='row', size_frac=0.1, gap_frac=0.005):
-    """
-    Place a trend-heatmap track directly adjacent to the main heatmap.
-
-    gap_frac : small figure-fraction gap between the heatmap edge and the track
-               (prevents tick labels from overlapping the heatmap border).
-
-    For axis='row':
-      - track sits to the right of the heatmap (+ gap)
-      - category labels (metadata columns) go on top as rotated xticklabels
-      - group-name tick labels appear on the RIGHT side of this track
-    For axis='col':
-      - track sits below the heatmap (+ gap)
-      - category labels (metadata rows) go on the left as yticklabels
-      - pathway-name tick labels appear on the BOTTOM of this track
-    """
-    fig = g.figure
-    heat_pos = g.ax_heatmap.get_position()
-
-    if axis == 'row':
-        n_rows, n_cats = rgba.shape[0], rgba.shape[1]
-
-        ax = fig.add_axes([heat_pos.x1 + gap_frac, heat_pos.y0, size_frac, heat_pos.height])
-        ax.imshow(rgba, aspect='auto',
-                  extent=[-0.5, n_cats - 0.5, n_rows - 0.5, -0.5])
-
-        # Category labels on top — centred on each column
-        ax.set_xticks(np.arange(n_cats))
-        ax.set_xticklabels(category_labels, rotation=90, fontsize=5, ha="center")
-        ax.xaxis.tick_top()
-        ax.set_title("")   # no label
-
-        # Group-name tick labels on the RIGHT — centred on each row
-        ax.set_yticks(np.arange(n_rows))
-        ax.yaxis.set_label_position('right')
-        ax.yaxis.tick_right()
-        ax.set_yticklabels(tick_labels, fontsize=7, ha='left')
-        ax.set_ylim(n_rows - 0.5, -0.5)   # top-to-bottom, matching imshow
-
-        for r in range(value_mat.shape[0]):
-            for c in range(value_mat.shape[1]):
-                v = value_mat[r, c]
-                if not np.isnan(v):
-                    lum = 0.299*rgba[r,c,0] + 0.587*rgba[r,c,1] + 0.114*rgba[r,c,2]
-                    txt_col = 'black' if lum > 0.5 else 'white'
-                    ax.text(c, r, f"{v:.2g}", ha='center', va='center',
-                            fontsize=4, color=txt_col)
-
-    else:
-        n_cats, n_cols = rgba.shape[0], rgba.shape[1]
-
-        ax = fig.add_axes([heat_pos.x0, heat_pos.y0 - gap_frac - size_frac,
-                           heat_pos.width, size_frac])
-        ax.imshow(rgba, aspect='auto',
-                  extent=[-0.5, n_cols - 0.5, n_cats - 0.5, -0.5])
-
-        # Category labels on the left — centred on each row
-        ax.set_yticks(np.arange(n_cats))
-        ax.set_yticklabels(category_labels, fontsize=5)
-        ax.set_ylabel("")   # no label
-        ax.set_ylim(n_cats - 0.5, -0.5)
-
-        # Pathway-name tick labels on the BOTTOM — centred on each column
-        ax.set_xticks(np.arange(n_cols))
-        ax.xaxis.set_label_position('bottom')
-        ax.xaxis.tick_bottom()
-        ax.set_xticklabels(tick_labels, rotation=90, fontsize=7,
-                           ha='center', rotation_mode='default')
-        ax.set_xlim(-0.5, n_cols - 0.5)
-
-        for r in range(value_mat.shape[0]):
-            for c in range(value_mat.shape[1]):
-                v = value_mat[r, c]
-                if not np.isnan(v):
-                    lum = 0.299*rgba[r,c,0] + 0.587*rgba[r,c,1] + 0.114*rgba[r,c,2]
-                    txt_col = 'black' if lum > 0.5 else 'white'
-                    ax.text(c, r, f"{v:.2g}", ha='center', va='center',
-                            fontsize=4, color=txt_col)
-
-    for spine in ax.spines.values(): spine.set_visible(False)
-
-_PANEL_SCALE_TEXT = {
-    "counts": ("Cell colour (viridis) = number of features in the group that belong to the pathway; "
-               "scale runs from 0 (dark) to the maximum count (bright).",
-               "a bright cell means many of the group's features fall in that pathway."),
-    "normalized": ("Cell colour (magma) = fraction of all the pathway's features found in the group "
-                   "(each pathway column sums to 1); scale runs from 0 to 1.",
-                   "a bright cell means that group holds most of the pathway's features."),
-    "enrichment": ("Cell colour (RdBu_r) = fold enrichment, observed / expected feature overlap; "
-                   "1 means no enrichment, higher means over-represented. Stars give BH-FDR adjusted "
-                   "hypergeometric p-values (* padj<0.05, ** padj<0.01, *** padj<0.001).",
-                   "a dark red starred cell means the group is significantly over-represented in the pathway."),
-}
-
-def _build_panel_description(name, summary, has_row_trend, has_col_trend, row_trends, col_trends):
-    scale, example = _PANEL_SCALE_TEXT[name]
-    parts = [f"{summary}.", "Rows = feature groups; columns = pathways. " + scale,
-             "Grey squares next to the dendrograms (with numbers) = count of features of each data type "
-             "(label = data-type prefix) in that row/column; darker = more features."]
-    if has_row_trend or has_col_trend:
-        where = " and ".join(
-            w for w, h in (("right of the heatmap (per group)", has_row_trend),
-                           ("below the heatmap (per pathway)", has_col_trend)) if h)
-        cats = row_trends.columns if has_row_trend else col_trends.columns
-        parts.append(f"Trend heatmaps ({where}) = share of the member features' summed abundance "
-                     f"found in each metadata category ({', '.join(map(str, cats))}): abundances are "
-                     "summed per sample, pooled over replicates, and divided by the total, so each "
-                     "group/pathway sums to 1 across categories (data types weighted equally). "
-                     "Darker = larger share; each track scaled independently; numbers are the plotted values.")
-    parts.append("Example: " + example)
-    return " ".join(parts)
-
-def _add_figure_description(fig, title, body, fontsize=8, title_fontsize=11):
-    """Place a bold title and a wrapped description box above the figure content.
-
-    Text is wrapped to the figure width using the measured width of the rendered text.
-    """
-    fig.canvas.draw()
-    renderer = fig.canvas.get_renderer()
-    fig_w_px = fig.get_figwidth() * fig.dpi
-    max_w_px = fig_w_px * 0.96
-
-    probe = fig.text(0, 0, "".join(["M", "n"] * 20), fontsize=fontsize)
-    char_px = probe.get_window_extent(renderer=renderer).width / 40
-    probe.remove()
-
-    width = max(20, int(max_w_px / char_px))
-    wrapped = textwrap.fill(body, width=width)
-    while width > 20:
-        t = fig.text(0.5, 1.0, wrapped, fontsize=fontsize)
-        w_px = t.get_window_extent(renderer=renderer).width
-        t.remove()
-        if w_px <= max_w_px:
-            break
-        width -= 2
-        wrapped = textwrap.fill(body, width=width)
-
-    box = fig.text(0.5, 1.01, wrapped, ha="center", va="bottom", fontsize=fontsize,
-                   bbox=dict(boxstyle="round,pad=0.5", facecolor="#f5f5f5", edgecolor="#999999"))
-    pad_px = 0.5 * fontsize * fig.dpi / 72 + 6
-    box_top = box.get_window_extent(renderer=renderer).y1 + pad_px
-    y_title = fig.transFigure.inverted().transform((0, box_top))[1]
-    fig.text(0.5, y_title, title, ha="center", va="bottom", fontsize=title_fontsize, fontweight="bold")
-
-def plot_group_pathway_heatmaps(counts_df, row_normalized_df, enrichment_matrix_df, pval_df,
-                                row_trends, col_trends, row_dtype_cols, row_dtype_cnt, row_dtype_norm,
-                                col_dtype_cols, col_dtype_cnt, col_dtype_norm,
-                                trend_cmap='Purples', output_dir=None, **kwargs):
-
-    n_rows, n_cols = len(row_normalized_df), len(row_normalized_df.columns)
-    square_cells = kwargs.get('square_cells', False)
-    layout = _compute_fixed_layout(n_rows, n_cols, row_dtype_cnt, col_dtype_cnt, row_trends, col_trends,
-                                   square_cells=square_cells)
-
-    row_link = linkage(row_normalized_df.values, method='average')
-    col_link = linkage(row_normalized_df.values.T, method='average')
-
-    has_row_trend = row_trends is not None and not row_trends.empty
-    has_col_trend = col_trends is not None and not col_trends.empty
-    n_row_trend_cats = row_trends.shape[1] if has_row_trend else 0
-    n_col_trend_cats = col_trends.shape[1] if has_col_trend else 0
-
-    trend_gap = kwargs.get('trend_gap', 0.008)   # configurable gap (figure-fraction)
-
-    common = dict(
-        row_linkage=row_link, col_linkage=col_link, row_cluster=True, col_cluster=True,
-        figsize=layout["figsize"],
-        dendrogram_ratio=layout["dendrogram_ratio"],
-        colors_ratio=layout["colors_ratio"],
-        # Colorbar: top-left corner, above the row dendrogram (clear of the y-axis)
-        cbar_pos=(0.00, 0.93, 0.015, 0.05),
-    )
-
-    panels = [
-        ("counts",      counts_df,            "viridis", "Feature Count",
-         "Number of features from each data type that belong to each pathway"),
-        ("normalized",  row_normalized_df,    "magma",   "Fraction of Pathway",
-         "Fraction of pathway features represented in each group (row-normalised)"),
-        ("enrichment",  enrichment_matrix_df, "RdBu_r",  "Fold Enrichment",
-         "Observed / expected feature overlap (hypergeometric enrichment)"),
-    ]
-
-    figs = {}
-    for name, df, cmap, title, description in panels:
-        g = sns.clustermap(df, cmap=cmap, row_colors=row_dtype_cols, col_colors=col_dtype_cols, **common)
-
-        curr_row_order = df.index[g.dendrogram_row.reordered_ind].tolist()
-        curr_col_order = df.columns[g.dendrogram_col.reordered_ind].tolist()
-
-        # Suppress heatmap tick labels that will be re-drawn on the trend tracks,
-        # and remove the axis labels ("group" / "pathway").
-        ax_hm = g.ax_heatmap
-        ax_hm.set_xlabel("")
-        ax_hm.set_ylabel("")
-        if has_row_trend:
-            # y-tick labels (group names) will appear on the right of the row trend track
-            ax_hm.set_yticks(ax_hm.get_yticks())
-            ax_hm.set_yticklabels([])
-        else:
-            ax_hm.tick_params(axis='y', labelsize=7)
-        if has_col_trend:
-            # x-tick labels (pathway names) will appear on the bottom of the col trend track
-            ax_hm.set_xticks(ax_hm.get_xticks())
-            ax_hm.set_xticklabels([])
-        else:
-            ax_hm.tick_params(axis='x', labelsize=7, rotation=90, ha='right', rotation_mode='anchor')
-
-        if name == "enrichment":
-            _overlay_significance(g, pval_df, curr_row_order, curr_col_order)
-        _add_figure_description(
-            g.figure, title,
-            _build_panel_description(name, description, has_row_trend, has_col_trend,
-                                     row_trends, col_trends))
-
-        _annotate_dtype_counts(g, row_dtype_cnt, row_dtype_norm, curr_row_order, axis='row')
-        _annotate_dtype_counts(g, col_dtype_cnt, col_dtype_norm, curr_col_order, axis='col')
-
-        if has_row_trend or has_col_trend:
-            fig = g.figure
-            fig.canvas.draw()
-            renderer = fig.canvas.get_renderer()
-            heat_pos = ax_hm.get_position()
-            fig_w_px, fig_h_px = fig.get_size_inches() * fig.dpi
-            heat_w_px = heat_pos.width  * fig_w_px
-            heat_h_px = heat_pos.height * fig_h_px
-
-            cell_h_px = heat_h_px / n_rows   # height of one heatmap row
-
-            if has_row_trend:
-                row_vals = row_trends.values.ravel()
-                row_vals = row_vals[~np.isnan(row_vals)]
-                widest_str = max(
-                    (f"{v:.2g}" for v in row_vals),
-                    key=len,
-                    default="0.0"
-                )
-                # Measure pixel width of that string at fontsize=4
-                tmp = fig.text(0, 0, widest_str, fontsize=4, visible=False)
-                fig.canvas.draw()
-                txt_w_px = tmp.get_window_extent(renderer=renderer).width
-                tmp.remove()
-                TEXT_PAD_PX = 12   # padding on each side of the text
-                col_cell_w_px = txt_w_px + 2 * TEXT_PAD_PX
-                row_trend_frac_w = (col_cell_w_px * n_row_trend_cats) / fig_w_px
-            else:
-                row_trend_frac_w = 0.0
-
-            # Col trend: n_col_trend_cats rows, each cell_h_px tall
-            col_trend_frac_h = (cell_h_px * n_col_trend_cats) / fig_h_px if has_col_trend else 0.0
-        else:
-            row_trend_frac_w = layout["row_trend_frac_w"]
-            col_trend_frac_h = layout["col_trend_frac_h"]
-
-        # Each trend track is colour-scaled independently from its own data.
-        if has_row_trend:
-            row_trend_aligned = row_trends.reindex(curr_row_order)
-            rgba = _values_to_rgba_share(row_trend_aligned.values, cmap=trend_cmap)
-            _add_trend_track(g, rgba, value_mat=row_trend_aligned.values,
-                              category_labels=row_trend_aligned.columns,
-                              tick_labels=curr_row_order,
-                              axis='row', size_frac=row_trend_frac_w,
-                              gap_frac=trend_gap)
-
-        if has_col_trend:
-            col_trend_aligned = col_trends.reindex(curr_col_order)
-            # rgba shape: (n_cats, n_pathways, 4)  — transpose values for imshow
-            rgba = _values_to_rgba_share(col_trend_aligned.values.T, cmap=trend_cmap)
-            _add_trend_track(g, rgba, value_mat=col_trend_aligned.values.T,
-                              category_labels=col_trend_aligned.columns,
-                              tick_labels=curr_col_order,
-                              axis='col', size_frac=col_trend_frac_h,
-                              gap_frac=trend_gap)
-
-        figs[name] = g.figure
-
-    if output_dir:
-        out = pathlib.Path(output_dir)
-        out.mkdir(parents=True, exist_ok=True)
-        for name, fig in figs.items():
-            fig.savefig(out / f"heatmap_{name}.png", bbox_inches='tight', dpi=300)
-    return figs
-
-# ==========================================
-# 3. INTEGRATION
-# ==========================================
-
-def _is_noise_group(label) -> bool:
-    """Grouping labels meaning 'not in a real group' (HDBSCAN noise, WGCNA grey)."""
-    return str(label).lower() in {"noise", "grey", "gray", "-1", "unassigned"}
-
-
-def enrichment_long_table(overlap_mat, fold_mat, pval_mat, padj_mat, exploded,
-                          background='annotated', missing_token='Unassigned') -> pd.DataFrame:
-    """Long ``term_id, group, k, K, n, N, fold, p, padj`` table of every tested pair (k > 0)."""
-    is_annotated = exploded['pathway'] != missing_token
-    universe = exploded[is_annotated] if background == 'annotated' else exploded
-    N_total = universe.index.nunique()
-    group_n = universe.index.to_series().groupby(universe['group']).nunique()
-    testable = exploded[is_annotated]
-    term_K = testable.index.to_series().groupby(testable['pathway']).nunique()
-    k = overlap_mat.stack()
-    k = k[k > 0]
-    out = pd.DataFrame({
-        'term_id': k.index.get_level_values(0).astype(str),
-        'group': k.index.get_level_values(1).astype(str),
-        'k': k.to_numpy(),
-    })
-    out['K'] = out['term_id'].map(term_K).fillna(0).astype(int).to_numpy()
-    out['n'] = out['group'].map(group_n).fillna(0).astype(int).to_numpy()
-    out['N'] = N_total
-    keys = list(zip(k.index.get_level_values(0), k.index.get_level_values(1)))
-    out['fold'] = [fold_mat.at[t, g] for t, g in keys]
-    out['p'] = [pval_mat.at[t, g] for t, g in keys]
-    out['padj'] = [padj_mat.at[t, g] for t, g in keys]
-    return out
-
-
-def compare_groups_to_pathways(
-    node_table: pd.DataFrame,
-    abundance_df: pd.DataFrame,
-    metadata_df: pd.DataFrame,
-    output_dir: str = None,
-    pe: dict = None,
-) -> dict:
-
-    log_annotation_coverage(
-        node_table, cols=[pe['pathway_col']],
-        title=f"'{pe['pathway_col']}' coverage of features in the node table, by data type",
-    )
-    exploded = prepare_universe(node_table, pe['pathway_col'], 'group', pe)
-    missing_token = pe.get('missing_token', 'Unassigned')
-    exclude_groups = sorted({g for g in exploded['group'].unique() if _is_noise_group(g)})
-    overlap_mat, fold_mat, pval_mat, padj_mat = compute_enrichment_matrix(
-        exploded, alpha=pe['alpha'], fdr_method=pe.get('fdr_method', 'fdr_bh'),
-        missing_token=missing_token, background=pe.get('background', 'annotated'),
-        exclude_groups=exclude_groups,
-    )
-    if overlap_mat.empty:
-        raise ValueError(f"No testable pathway/group pairs for '{pe['pathway_col']}' after universe filtering.")
-
-    # selected_pathways: {ann_type: [term IDs]} mapping; a plain list applies to every type
-    selected_pathways = pe.get('selected_pathways', None)
-    if isinstance(selected_pathways, dict):
-        selected_pathways = selected_pathways.get(pe['pathway_col'])
-    if selected_pathways:
-        # User-specified subset takes priority over ranking entirely.
-        available = set(padj_mat.index)
-        requested = list(dict.fromkeys(selected_pathways))  # de-dup, preserve order
-        missing = [p for p in requested if p not in available]
-        if missing:
-            log.warning(f"[compare_groups_to_pathways] Warning: {len(missing)} requested "
-                  f"pathway(s) not found after universe filtering (dropped by "
-                  f"min_features_per_pathway/bipartite_only, or misspelled): {missing}")
-        chosen_pathways = [p for p in requested if p in available]
-        if not chosen_pathways:
-            raise ValueError(
-                "None of the requested `selected_pathways` are present in the "
-                "tested/filtered pathway universe."
-            )
-        # Groups restricted to those with >=1 feature in the chosen pathways.
-        kept_groups = sorted(
-            set(exploded.loc[exploded['pathway'].isin(chosen_pathways), 'group'].unique())
-            - set(exclude_groups)
-        )
-    else:
-        if pe.get('rank_by') == 'summed_significance':
-            rank_scores = -np.log10(padj_mat.clip(lower=1e-300)).sum(axis=1).sort_values(ascending=False)
-        elif pe.get('rank_by') == 'feature_count':
-            rank_scores = (
-                exploded[exploded['pathway'] != missing_token]
-                .groupby('pathway').size().sort_values(ascending=False)
-            )
-        elif pe.get('rank_by') == 'mean_abs_value':
-            rank_scores = (
-                exploded[exploded['pathway'] != missing_token]
-                .groupby('pathway').mean(numeric_only=True).max(axis=1).sort_values(ascending=False)
-            )
-        else:
-            raise ValueError(f"Unknown rank_by method: {pe.get('rank_by')}")
-        # only tested pathways can be shown (e.g. a term found only in HDBSCAN noise is never tested)
-        rank_scores = rank_scores[rank_scores.index.isin(padj_mat.index)]
-        chosen_pathways = rank_scores.head(pe['top_n']).index.tolist()
-        # Heatmap rows: groups with at least one significant enrichment among the shown
-        # pathways (falls back to the most enriched groups when none pass alpha).
-        shown_padj = padj_mat.loc[chosen_pathways]
-        sig_groups = shown_padj.columns[(shown_padj < pe['alpha']).any(axis=0)]
-        if len(sig_groups) == 0:
-            sig_groups = shown_padj.min(axis=0).nsmallest(min(50, shown_padj.shape[1])).index
-        kept_groups = sorted(sig_groups)
-
-    counts_df = overlap_mat.T.loc[kept_groups, chosen_pathways]
-    enrich_df = fold_mat.T.loc[kept_groups, chosen_pathways]
-    padj_df   = padj_mat.T.loc[kept_groups, chosen_pathways]
-    norm_df   = counts_df.div(counts_df.sum(axis=0).replace(0, np.nan), axis=1).fillna(0)
-
-    row_dtype_cols, row_dtype_cnt, row_dtype_norm = _get_dtype_composition(exploded, 'group', kept_groups)
-    col_dtype_cols, col_dtype_cnt, col_dtype_norm = _get_dtype_composition(exploded, 'pathway', chosen_pathways)
-
-    row_trends = get_trend_values(abundance_df, node_table, 'group', metadata_df, pe.get('trend_sort_by'),
-                                  pe.get('trend_collapse_by'), pe.get('trend_agg', 'median'))
-    col_trends = get_trend_values(abundance_df, exploded, 'pathway', metadata_df, pe.get('trend_sort_by'),
-                                  pe.get('trend_collapse_by'), pe.get('trend_agg', 'median'))
-
-    # Descriptive labels: "M00001 (Glycolysis ...)" for KEGG modules/reactions/
-    # pathways. Full names go to the CSVs; heatmap labels are truncated.
-    all_terms = [t for t in padj_mat.index if t != missing_token]
-    term_names = get_term_names(node_table, pe['pathway_col'], all_terms)
-    plot_labels = get_term_labels(
-        node_table, pe['pathway_col'], chosen_pathways,
-        max_name_len=pe.get('label_max_chars', 60),
-    )
-
-    def _relabel_cols(df):
-        return df.rename(columns=plot_labels)
-
-    def _relabel_index(df):
-        return df.rename(index=plot_labels) if df is not None else df
-
-    # ---- Export everything
-    if output_dir:
-        out = pathlib.Path(output_dir)
-        out.mkdir(parents=True, exist_ok=True)
-
-        exploded.assign(pathway_name=exploded['pathway'].map(term_names).fillna("")).to_csv(
-            out / "exploded_universe.csv"
-        )
-        pd.DataFrame(
-            {"pathway": all_terms, "pathway_name": [term_names.get(t, "") for t in all_terms]}
-        ).to_csv(out / "pathway_names.csv", index=False)
-
-        overlap_mat.to_csv(out / "full_overlap_matrix.csv")
-        fold_mat.to_csv(out / "full_fold_enrichment_matrix.csv")
-        pval_mat.to_csv(out / "full_pvalue_matrix.csv")
-        padj_mat.to_csv(out / "full_padj_matrix.csv")
-
-        enrichment_long_table(overlap_mat, fold_mat, pval_mat, padj_mat, exploded,
-                              background=pe.get('background', 'annotated'),
-                              missing_token=missing_token).assign(
-            ann_type=pe['pathway_col'],
-            term_name=lambda d: d['term_id'].map(term_names).fillna(""),
-        ).to_csv(out / "enrichment_long.csv", index=False)
-
-        row_trends.to_csv(out / "group_trend_values.csv")
-        col_trends.to_csv(out / "pathway_trend_values.csv")
-
-        with open(out / "run_config.json", "w") as f:
-            json.dump({
-                "pe": {k: v for k, v in pe.items()},
-                "selected_pathways_requested": selected_pathways,
-                "selected_pathways_used": chosen_pathways,
-                "kept_groups": kept_groups,
-            }, f, indent=2, default=str)
-
-    # Heatmap last, so the tables above are written even when there is too little to draw. Clustering
-    # the heatmap needs at least two groups and two terms.
-    figs = None
-    if len(kept_groups) >= 2 and len(chosen_pathways) >= 2:
-        figs = plot_group_pathway_heatmaps(
-            counts_df=_relabel_cols(counts_df), row_normalized_df=_relabel_cols(norm_df),
-            enrichment_matrix_df=_relabel_cols(enrich_df), pval_df=_relabel_cols(padj_df),
-            row_trends=row_trends, col_trends=_relabel_index(col_trends),
-            row_dtype_cols=row_dtype_cols, row_dtype_cnt=row_dtype_cnt, row_dtype_norm=row_dtype_norm,
-            col_dtype_cols=_relabel_index(col_dtype_cols), col_dtype_cnt=_relabel_index(col_dtype_cnt),
-            col_dtype_norm=_relabel_index(col_dtype_norm),
-            trend_cmap=pe.get('trend_cmap', 'Purples'), output_dir=output_dir
-        )
-    else:
-        log.info(f"Heatmap for '{pe['pathway_col']}' skipped: {len(kept_groups)} group(s) x "
-                 f"{len(chosen_pathways)} term(s) to show (needs at least 2 x 2). Enrichment tables were written.")
-
-    return {"figs": figs, "padj_matrix": padj_df, "selected_pathways": chosen_pathways,
-            "full_padj_matrix": padj_mat, "full_overlap_matrix": overlap_mat,
-            "kept_groups": kept_groups, "pathway_names": term_names}

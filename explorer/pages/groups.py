@@ -5,7 +5,6 @@ from urllib.parse import parse_qs
 
 import dash_bootstrap_components as dbc
 import dash_cytoscape as cyto
-import numpy as np
 import pandas as pd
 from dash import Input, Output, State, dcc, html, no_update
 
@@ -13,8 +12,33 @@ from explorer import components as ui
 from explorer import figures as fg
 from explorer import theme as th
 from explorer.data import contrast_label
+from tools.explorer_bundle import network as net
+
+
+def set_test_table(b, entity_type, entity_id, variables, grid_id, export_name):
+    """The set test of one group (fry) or term (camera) for every one-df comparison; comparisons involving
+    the plotted variables (``variables``: the plotted and split-by variables) only, when there are any."""
+    a = b.associations_for(entity_type, entity_id)
+    if a.empty:
+        return ui.note("No set tests: too few features with complete data in any data type, or no one-df comparison.")
+    wanted = {v for v in variables if v}
+    involves = a["variable"].map(lambda v: bool(wanted & set(v.split(" × "))))
+    if involves.any():
+        a = a[involves]
+    a = a.sort_values("p")
+    caption = ("fry on the experimental design, one test per comparison (see Methods). The profile above is the "
+               "group's eigengene, a display of the members' shared pattern; the test uses the members' per-sample "
+               "log2 data." if entity_type == "group" else
+               "camera on the experimental design, one test per comparison (see Methods). The profile is the term's "
+               "eigengene, a display only; the test uses the members' per-sample log2 data.")
+    return html.Div([html.Div(caption, className="small text-secondary mb-1"),
+                     ui.grid(grid_id, a, [("variable", None, None, 120), ("comparison", None, None, 200),
+                                          ("test", None, None, 100), ("dtype", "data type", None, 90),
+                                          ("n", "features", "int", 80), ("effect", "mean log2 FC", "num", 110),
+                                          ("padj", "padj", "p", 80)], height=320, export_name=export_name)])
 
 MAX_WITHIN = 300
+MAX_WITHIN_EDGES = 1500   # a denser within-group network is slow to lay out and unreadable
 N_COLORED_GROUPS = 8
 
 
@@ -22,24 +46,38 @@ def _selected(search) -> str | None:
     return parse_qs((search or "").lstrip("?")).get("group", [None])[0]
 
 
+def _members_per_dtype(b, members, terms: pd.DataFrame) -> pd.DataFrame:
+    """For each (ann_type, term_id) in ``terms``: the group members (``members``: feature IDs) carrying it,
+    per data type (columns ``k_tx``, ``k_mx``, ...)."""
+    cols = [f"k_{d}" for d in b.dtypes]
+    sub = b.ann[b.ann["feature_id"].isin(members)].merge(terms.drop_duplicates(), on=["ann_type", "term_id"])
+    if sub.empty:
+        return pd.DataFrame(columns=["ann_type", "term_id"] + cols)
+    sub = sub.drop_duplicates(["ann_type", "term_id", "feature_id"])
+    sub = sub.assign(dtype=sub["feature_id"].map(b.features["dtype"]))
+    out = sub.groupby(["ann_type", "term_id", "dtype"]).size().unstack(fill_value=0)
+    out = out.reindex(columns=b.dtypes, fill_value=0).add_prefix("k_").reset_index()
+    return out
+
+
 def _network_caption(b) -> str:
     n = b.manifest.get("network", {})
     if b.network_kind == "real":
-        return (f"The run's own correlation network ({n.get('n_nodes', 0):,} features, {n.get('n_edges', 0):,} edges): "
-                "these edges are what defined the groups. Each point is a feature; nearby features are connected.")
+        return (f"The run's own {b.network_name} ({n.get('n_nodes', 0):,} features, {n.get('n_edges', 0):,} edges): "
+                "these edges are what defined the groups. Each point is a feature; nearby features are connected."
+                + b.drawn_edges_text())
     return (f"Derived network for display ({n.get('n_nodes', 0):,} features, {n.get('n_edges', 0):,} edges): the "
             f"{b.manifest.get('grouping_method')} method does not produce edges, so each feature is linked to its "
             f"{n.get('k', 5)} most correlated grouped features. Each group is drawn as its own cluster; related "
-            "groups (more edges between them) sit closer together. Groups were formed by the clustering itself (see "
-            "'Clustering tree'), not by these edges.")
+            "groups (more edges between them) sit closer together. Groups were formed by the clustering itself"
+            + (" (see 'Clustering tree')" if b.native else "") + ", not by these edges." + b.drawn_edges_text())
 
 
 def layout(b, params):
     native = b.native or {}
     views = [{"label": "Feature network", "value": "network"}]
     if native.get("kind") == "dendrogram":
-        views.append({"label": "Clustering tree (dendrogram)" + (" — approximate" if native.get("approximate") else ""),
-                      "value": "native"})
+        views.append({"label": native["label"], "value": "native"})
     elif native.get("kind") == "hdbscan_tree":
         views.append({"label": "Clustering tree (HDBSCAN condensed tree)", "value": "native"})
     group = params.get("group")
@@ -56,14 +94,16 @@ def layout(b, params):
                                             "chosen" if group in b.groups.index else "group",
                                             style={"minWidth": "240px"}, persistence=f"group:{group}")),
             html.Div(ui.labeled("Groups to color", ui.dropdown(
-                "gr-color-groups", [{"label": f"{g} ({int(n):,})", "value": g} for g, n in
-                                    b.groups.loc[~b.groups["is_noise"], "size"].items()],
+                "gr-color-groups", _group_options(b, False, [group] if group in b.groups.index else []),
                 [group] if group in b.groups.index else [], multi=True, clearable=True, searchable=True,
                 placeholder="pick one or more groups…", style={"minWidth": "300px"},
                 persistence=f"group:{group}")),
                 id="gr-color-groups-wrap", style={} if group in b.groups.index else {"display": "none"}),
-            dbc.Switch(id="gr-edges", label="Show edges", className="mb-1 small",
-                       value=b.network_kind == "real" or len(b.feature_edges) <= 5000),
+            html.Div([
+                dbc.Switch(id="gr-edges", label="Show edges", className="mb-1 small",
+                           value=b.network_kind == "real" or len(b.drawn_edges) <= 5000),
+                ui.spanning_switch("gr-spanning", b, "Only groups spanning data types"),
+            ]),
             ui.labeled("Highlight terms or features (several allowed)",
                        ui.dropdown("gr-highlight", b.with_current(b.default_options(["term", "feature"]), hl_values),
                                    hl_values, multi=True, clearable=True, searchable=True,
@@ -111,6 +151,20 @@ def _color_options(b):
     return opts
 
 
+def _groups_shown(b, spanning: bool):
+    """The non-noise groups, largest first; ``spanning`` keeps those with features of more than one data type."""
+    g = b.groups[~b.groups["is_noise"]].sort_values("size", ascending=False)
+    return g[g["n_dtypes"] > 1] if spanning else g
+
+
+def _group_options(b, spanning: bool, keep=None):
+    """Options of the group picker, labelled with the features per data type; ``keep`` stays listed."""
+    g = _groups_shown(b, spanning)
+    extra = [x for x in (keep or []) if x in b.groups.index and x not in g.index]
+    rows = pd.concat([b.groups.loc[extra], g]) if extra else g
+    return [{"label": f"{gid} ({c})", "value": gid} for gid, c in rows["composition"].items()]
+
+
 def _colored_groups(b, mode="group", chosen=None):
     g = b.groups[~b.groups["is_noise"]].sort_values("size", ascending=False)
     if mode == "every":
@@ -127,6 +181,11 @@ def register(app, b):
         opts = b.search(query, kinds=["term", "feature"], limit=300) if query else \
             b.default_options(["term", "feature"])
         return b.with_current(opts, current)
+
+    @app.callback(Output("gr-color-groups", "options"), Input("gr-spanning", "value"),
+                  State("gr-color-groups", "value"))
+    def group_options(spanning, chosen):
+        return _group_options(b, bool(spanning), chosen)
 
     @app.callback(Output("gr-color-groups-wrap", "style"), Input("gr-color", "value"))
     def show_group_picker(color):
@@ -154,7 +213,7 @@ def register(app, b):
         f = f[f["group"].map(b.groups["size"]).fillna(0) >= min_size]
         sets = _highlight_sets(b, hl)
         color = color or "group"
-        fig = fg.network_figure(f, b.feature_edges if show_edges else b.feature_edges.iloc[:0], theme,
+        fig = fg.network_figure(f, b.drawn_edges if show_edges else b.drawn_edges.iloc[:0], theme,
                                 color if color in ("dtype", "annotation") else "group",
                                 _colored_groups(b, color, chosen), _selected(search), sets)
         fig.update_layout(uirevision="network")
@@ -206,47 +265,50 @@ def register(app, b):
         return ui.href("/groups", group=g) if g else no_update
 
     # ---- selected group -------------------------------------------------------------------
-    @app.callback(Output("gr-summary", "children"), Output("gr-detail", "children"), Input("url", "search"))
-    def detail(search):
+    @app.callback(Output("gr-summary", "children"), Output("gr-detail", "children"), Input("url", "search"),
+                  Input("gr-spanning", "value"))
+    def detail(search, spanning):
         g = _selected(search)
+        params = {k: v[0] for k, v in parse_qs((search or "").lstrip("?")).items()}
         if not g or g not in b.groups.index:
+            shown = _groups_shown(b, bool(spanning))
             hint = ui.card("No group selected", html.Div([
                 html.P("Click a feature in the network, a leaf of the clustering tree, or a row below. You can also "
-                       "search for a group in the top bar.", className="small"),
-                ui.grid("gr-top", b.groups.reset_index().head(500),
-                        [("group", None, None, 130), ("size", "features", "int", 90),
-                         ("frac_annotated", "annotated", "num", 100), ("top_term", "top enriched term")],
+                       "search for a group in the top bar. Sort by a data type's column to find the groups richest "
+                       "in it.", className="small"),
+                ui.grid("gr-top", shown.reset_index().head(500),
+                        [("group", None, None, 130), ("size", "features", "int", 90)] + b.composition_columns() +
+                        [("n_dtypes", "data types", "int", 100), ("frac_annotated", "annotated", "num", 100),
+                         ("coherence", "coherence", "num", 100),
+                         ("n_enriched_terms", "terms over-represented", "int", 170)],
                         height=300, export_name="groups"),
             ]))
             return hint, None
+        if ui.trigger() == "gr-spanning":     # the switch only filters the list of groups
+            return no_update, no_update
         r = b.groups.loc[g]
-        dtype_bits = " · ".join(f"{int(r[f'n_{d}'])} {d}" for d in b.dtypes if f"n_{d}" in r and r[f"n_{d}"] > 0)
-        summary = ui.card(f"{g}", [
+        summary = ui.card(html.Div([g, ui.bait_button("group", g)],
+                                   className="d-flex align-items-center flex-wrap gap-3"), [
             ui.stat_row([
-                ui.stat("Features", f"{int(r['size']):,}", dtype_bits),
+                ui.stat("Features", f"{int(r['size']):,}", r["composition"]),
                 ui.stat("Annotated", f"{r['frac_annotated']:.0%}" if pd.notna(r["frac_annotated"]) else "–"),
                 ui.stat("Coherence", f"{r['coherence']:.2f}" if pd.notna(r.get("coherence")) else "–",
                         "mean member correlation"),
-                ui.stat("Enriched terms", int(r.get("n_enriched_terms", 0))),
+                ui.stat("Terms over-represented", int(r.get("n_enriched_terms", 0)), "see the annotations tab"),
             ]),
-            html.Div([html.Span("Top enriched term: ", className="text-secondary"),
-                      html.Span(r["top_term"] if isinstance(r.get("top_term"), str) else "none at this FDR")],
-                     className="small mb-1"),
-            html.Div([html.Span("Strongest metadata association: ", className="text-secondary"),
+            html.Div([html.Span("Strongest design response (fry): ", className="text-secondary"),
                       html.Span(f"{r['best_variable']} · {contrast_label(r['best_contrast'])} (padj {ui.fmt_p(r['best_padj'])})"
-                                if isinstance(r.get("best_variable"), str) else "–")], className="small"),
+                                if isinstance(r.get("best_variable"), str) else "–")], className="small mb-1"),
         ])
         at_counts = b.enrichment_for_group(g)
         at_default = (at_counts[at_counts["padj"] < b.fdr]["ann_type"].value_counts().index.tolist() or
                       at_counts["ann_type"].value_counts().index.tolist() or [b.ann_types[0]["key"] if b.ann_types else None])[0]
         tabs = dbc.Tabs([
             dbc.Tab(label="Abundance profile", tab_id="profile", children=html.Div([
-                html.Div([ui.labeled("Metadata variable", ui.dropdown("gr-var", b.variable_options(),
-                                                                      b.variables[0] if b.variables else None))],
-                         className="controls mt-2"),
+                html.Div(ui.profile_controls(b, "gr", params), className="mt-2"),
                 dbc.Row([dbc.Col(ui.graph("gr-profile", 360), lg=7), dbc.Col(html.Div(id="gr-assoc"), lg=5)]),
             ])),
-            dbc.Tab(label="Knowledge-driven annotations", tab_id="annotations", children=html.Div([
+            dbc.Tab(label="Members' annotations", tab_id="annotations", children=html.Div([
                 html.Div([ui.labeled("Annotation type", ui.dropdown(
                     "gr-anntype", [{"label": a["label"], "value": a["key"]} for a in b.ann_types], at_default,
                     style={"minWidth": "260px"}))], className="controls mt-2"),
@@ -258,17 +320,16 @@ def register(app, b):
         return summary, ui.card(f"Inside {g}", tabs)
 
     @app.callback(Output("gr-profile", "figure"), Output("gr-assoc", "children"),
-                  Input("url", "search"), Input("gr-var", "value"), Input("filters", "data"), Input("theme", "data"))
-    def profile(search, var, filters, theme):
+                  Input("url", "search"), Input("gr-var", "value"), Input("gr-split", "value"), Input("filters", "data"),
+                  Input("theme", "data"))
+    def profile(search, var, split, filters, theme):
         g = _selected(search)
         if not g or g not in b.eig.index or not var:
             return th.empty_figure(theme, "No eigengene for this group"), None
-        fig = fg.profile_strip(b.eig.loc[g], b.samples, var, b.levels(var), theme, "Group eigengene (SD)")
-        a = b.associations_for("group", g)
-        a = a[a["variable"] == b.canonical(var)].sort_values("p")
-        tbl = ui.grid("gr-assoc-grid", a, [("contrast", "comparison", None, 220), ("effect", "Δ eigengene", "num"),
-                                           ("padj", "padj", "p")], height=320, export_name=f"{g}_associations")
-        return fig, tbl
+        fig = fg.profile_strip(b.eig.loc[g], b.samples, var, b.levels(var), theme,
+                               "Group eigengene (display only, SD)", split=split,
+                               split_levels=b.levels(split) if split else None)
+        return fig, set_test_table(b, "group", g, (var, split), "gr-assoc-grid", f"{g}_set_tests")
 
     @app.callback(Output("gr-comp", "figure"), Output("gr-enriched", "children"),
                   Input("url", "search"), Input("gr-anntype", "value"), Input("filters", "data"), Input("theme", "data"))
@@ -293,11 +354,24 @@ def register(app, b):
         allsig = allsig[allsig["padj"] < fdr].sort_values("padj").assign(
             entity_id=lambda d: d["ann_type"] + "::" + d["term_id"],
             annotation=lambda d: d["ann_type"].map(b.ann_label))
-        tbl = html.Div([html.Div(f"Significantly enriched terms, all annotation types (FDR < {fdr})",
-                                 className="small text-secondary mb-1"),
+        here = _members_per_dtype(b, members, allsig[["ann_type", "term_id"]])
+        allsig = allsig.merge(here, on=["ann_type", "term_id"], how="left")
+        here_cols = [(f"k_{d}", f"k {d}", "int", 70) for d in b.dtypes]
+        caption = (f"Terms over-represented among this group's members, all annotation types (stratified "
+                   f"hypergeometric test, FDR < {fdr}). k: members carrying the term (one per compound); k tx, "
+                   "k mx, ...: those member features per data type. These terms describe some of the members; they "
+                   "are not a name for the group, whose other members may do something else. Few or none is "
+                   "usual: a pathway's features rarely sit in one group (Knowledge-to-Data Comparison shows how "
+                   "they co-vary and spread).")
+        if allsig.empty:
+            caption = (f"No term is over-represented in this group at FDR < {fdr}. That is usual and does not mean "
+                       "the group is meaningless: a pathway's features rarely sit in one group (Knowledge-to-Data "
+                       "Comparison shows how they co-vary and spread). The bars show which terms its members "
+                       "carry.")
+        tbl = html.Div([html.Div(caption, className="small text-secondary mb-1"),
                         ui.grid("gr-enr-grid", allsig, [("entity_id", None, None, 120), ("term_name", "name"),
-                                                        ("annotation", "type", None, 150), ("k", "k", "int", 60),
-                                                        ("fold", "fold", "num", 70), ("padj", "padj", "p", 80)],
+                                                        ("annotation", "type", None, 150), ("k", "k", "int", 60)] +
+                                here_cols + [("fold", "fold", "num", 70), ("padj", "padj", "p", 80)],
                                 height=400, export_name=f"{g}_enrichment")])
         return fig, tbl
 
@@ -308,14 +382,17 @@ def register(app, b):
             return None
         m = b.group_members(g).reset_index().sort_values("kME", ascending=False)
         n_un = int((~m["is_annotated"]).sum())
+        cols = [("feature_id", None, None, 220), ("dtype", None, None, 70), ("display_name", "name"),
+                ("kME", "kME", "num", 90), ("degree", "degree", "int", 90),
+                ("is_annotated", "annotated", None, 100), ("n_terms", "terms", "int", 80)]
+        if b.has_formulas and "formula" in m.columns:
+            cols.insert(3, ("formula", "predicted formula", None, 140))
         return html.Div([
             html.Div(f"{len(m):,} members; {n_un:,} have no annotation of any type. kME = correlation with the "
-                     "group eigengene (how typical the feature is of the group). Degree = network neighbours.",
+                     "group eigengene (how typical the feature is of the group). Degree = network neighbours. "
+                     "A feature's page shows its molecular family or genome neighbourhood.",
                      className="small text-secondary mb-1"),
-            ui.grid("gr-mem-grid", m, [("feature_id", None, None, 220), ("dtype", None, None, 70), ("display_name", "name"),
-                                       ("kME", "kME", "num", 90), ("degree", "degree", "int", 90),
-                                       ("is_annotated", "annotated", None, 100), ("n_terms", "terms", "int", 80)],
-                    height=480, export_name=f"{g}_members"),
+            ui.grid("gr-mem-grid", m, cols, height=480, export_name=f"{g}_members"),
         ])
 
     @app.callback(Output("gr-within", "children"), Input("url", "search"), Input("theme", "data"))
@@ -331,11 +408,15 @@ def register(app, b):
         ids = list(m.index[:MAX_WITHIN])
         idset = set(ids)
         sub = inside[inside["source"].isin(idset) & inside["target"].isin(idset)]
-        caption = ("Edges of the run's correlation network between members of this group." if b.network_kind == "real"
+        caption = (f"Edges of the run's {b.network_name} between members of this group." if b.network_kind == "real"
                    else "Edges of the derived nearest-neighbour network between members of this group "
                         "(a display aid; the clustering did not use edges).")
         if len(m) > MAX_WITHIN:
             caption += f" Showing the {MAX_WITHIN} best-connected members of {len(m):,}."
+        if len(sub) > MAX_WITHIN_EDGES:
+            caption += (f" Drawing {MAX_WITHIN_EDGES:,} of their {len(sub):,} edges: every member's strongest edges "
+                        "first.")
+            sub = net.strongest_edges(sub, MAX_WITHIN_EDGES)
         connected = set(sub["source"]) | set(sub["target"])
         if len(ids) - len(connected) > 0:
             caption += f" {len(ids) - len(connected):,} shown members have no edge to another member."

@@ -1,5 +1,4 @@
-"""Shared helpers for sample metadata: which columns are study variables, their types,
-and nesting (pseudo-replication) structure.
+"""Shared helpers for sample metadata: which columns are study variables and their types.
 
 Used by the pipeline (plots) and by the explorer bundle (statistics), so both agree on
 what "all available metadata variables" means.
@@ -12,6 +11,10 @@ import numpy as np
 import pandas as pd
 
 ID_COLUMNS = {"unique_group", "sample_id"}
+# Link-table helper columns: the sample key, the condition label (a combination of the metadata
+# columns) and the replicate number. They label, align and colour samples but are not model
+# factors unless user_settings.design names them (e.g. block: [treatment, replicate]).
+BOOKKEEPING_COLUMNS = {"unique_group", "group", "replicate"}
 CONTINUOUS_MIN_LEVELS = 6
 
 
@@ -26,7 +29,7 @@ def infer_metadata_variables(
 ) -> List[str]:
     """Return the study variables to use.
 
-    ``requested`` (e.g. ``user_settings.variable_list``) wins when non-empty. Otherwise
+    ``requested`` (e.g. ``user_settings.design.factors``) wins when non-empty. Otherwise
     every metadata column is used except ID columns: the per-dataset raw sample-name
     columns (``tx``, ``mx_hilic_pos``...), ``unique_group``, unnamed index columns,
     constant columns, and columns whose values are unique per row.
@@ -79,7 +82,7 @@ def infer_variable_types(
 
 def identical_variables(metadata: pd.DataFrame, variables: Iterable[str]) -> Dict[str, str]:
     """Variables that split the samples into exactly the same groups as an earlier variable
-    (e.g. ``group`` = ``organism`` + ``lineage`` label when lineage is nested in organism).
+    (e.g. a ``strain_label`` column that relabels ``strain``).
 
     Testing both would duplicate every result, so each duplicate maps to the first variable
     with that partition: ``{duplicate: kept}``.
@@ -102,37 +105,6 @@ def identical_variables(metadata: pd.DataFrame, variables: Iterable[str]) -> Dic
         else:
             kept.append(v)
     return aliases
-
-
-def detect_nesting(metadata: pd.DataFrame, variables: Iterable[str]) -> Dict[str, Optional[str]]:
-    """For each variable, the experimental unit it should be tested at.
-
-    Variable ``A`` is *nested over* variable ``B`` when every level of ``B`` maps to a
-    single level of ``A`` and ``B`` has more levels than ``A`` (e.g. ``organism`` within
-    ``lineage``). Replicate samples within one ``B`` level are then not independent
-    observations of ``A``; ``A`` must be tested on ``B``-level means (n = number of ``B``
-    levels). Among candidate ``B`` variables, the one with the most levels that still
-    has replication (fewer levels than samples) is chosen.
-
-    Returns ``{A: B or None}``.
-    """
-    variables = list(variables)
-    n = len(metadata)
-    out: Dict[str, Optional[str]] = {}
-    for a in variables:
-        best, best_levels = None, 0
-        a_levels = metadata[a].nunique(dropna=True)
-        for b in variables:
-            if b == a:
-                continue
-            sub = metadata[[a, b]].dropna()
-            b_levels = sub[b].nunique()
-            if not (a_levels < b_levels < n):
-                continue
-            if (sub.groupby(b)[a].nunique() <= 1).all() and b_levels > best_levels:
-                best, best_levels = b, b_levels
-        out[a] = best
-    return out
 
 
 def is_noise_label(label) -> bool:

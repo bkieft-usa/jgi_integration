@@ -18,17 +18,41 @@ if not log.handlers:
 DATA_TYPES = ("tx", "mx", "px")
 INPUT_STATES = ("raw", "prenormalized")
 PAIRINGS = ("paired", "unpaired")
-normalization_methodS = ("auto", "median_of_ratios", "pqn", "median", "tic", "none")
-LOG_TRANSFORMS = ("auto", "vst", "log2")
+NORMALIZATION_METHODS = ("auto", "median_of_ratios", "pqn", "median", "tic", "none")
+IMPUTATION_METHODS = ("min_fraction",)
+OUTLIER_FILTER_METHODS = ("grubbs", "none")
 _DEFAULT_NORMALIZATION = {"tx": "median_of_ratios", "mx": "pqn", "px": "pqn"}
-_DEFAULT_LOG_TRANSFORM = {"tx": "vst", "mx": "log2", "px": "log2"}
+_DEFAULT_IMPUTATION = {"method": "min_fraction", "fraction": 2 / 3}
+_REMOVED_IMPUTATION_KEYS = {"q", "tune_sigma", "seed"}    # MinProb, removed 2026-12-11
+DEFAULT_OUTLIER_ALPHA = 0.01
+OUTLIER_SAMPLE_SHARE_WARN = 0.2    # warn when one sample is the outlying replicate of more of the removed features
+# Unpaired (condition-resolution) profiles are z-scored across k condition medians, leaving k - 2
+# degrees of freedom: k = 2 makes every feature +-0.707, k = 3 puts every profile on one circle.
+MIN_UNPAIRED_CONDITIONS = 4
+RECOMMENDED_UNPAIRED_CONDITIONS = 8
 _CHROMATOGRAPHY_POLARITY_RE = re.compile(r"_([^_]+)_(pos|neg)$")
 _POLARITY_RE = re.compile(r"_(positive|negative|pos|neg)$")
+# Metabolomics processing methods (datasets.mx.method). The method name is also the subfolder of
+# raw_data/<mx dataset_dir>/ that holds its result files.
+MX_METHOD_NAMES = {
+    "standard": "JGI untargeted metabolomics (MZmine, GNPS2 FBMN library search)",
+    "everything_bagel": "GNPS2 Everything Bagel",
+}
+MX_METHOD_QUANTITY = {"standard": "peak height", "everything_bagel": "peak area"}
+MX_METHODS = tuple(MX_METHOD_NAMES)
+DEFAULT_MX_METHOD = "standard"
 
 
 def _check_choice(value: Any, choices: Tuple[str, ...], name: str) -> None:
     if value not in choices:
         raise ValueError(f"{name} must be one of {list(choices)}, got '{value}'.")
+
+
+def mx_method(mx_config: Optional[dict]) -> str:
+    """``datasets.mx.method`` (default ``standard``), checked against ``MX_METHODS``."""
+    method = (mx_config or {}).get("method") or DEFAULT_MX_METHOD
+    _check_choice(method, MX_METHODS, "datasets.mx.method")
+    return method
 
 
 def inspect_input(data: pd.DataFrame, data_type: str, input_state: str) -> Dict[str, Any]:
@@ -206,7 +230,7 @@ def normalize_samples(
     data: pd.DataFrame, method: str = "auto", data_type: str = "tx"
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """Divide each sample by its size factor. Returns (normalized, size_factors[samples x groups])."""
-    _check_choice(method, normalization_methodS, "normalization_method")
+    _check_choice(method, NORMALIZATION_METHODS, "normalization_method")
     if method == "auto":
         method = _DEFAULT_NORMALIZATION[data_type]
     X = data.astype(float)
@@ -223,78 +247,85 @@ def normalize_samples(
     return pd.DataFrame(values, index=X.index, columns=X.columns), pd.DataFrame(factors)
 
 
-def impute_feature_minimum(data: pd.DataFrame) -> pd.DataFrame:
-    """Treat zeros/NaN as missing and fill with each feature's minimum observed value.
+def _imputation_settings(imputation: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Validate an ``imputation`` config block and fill in the defaults (non-detects = 2/3 of the
+    lowest detected value of their table)."""
+    cfg = dict(imputation or {})
+    removed = sorted(set(cfg) & _REMOVED_IMPUTATION_KEYS)
+    if removed or cfg.get("method") == "minprob":
+        raise ValueError(
+            f"imputation: MinProb was removed (keys {removed or ['method: minprob']}). Non-detected values are now "
+            "set to a fraction of the lowest detected value of their table; use "
+            "'imputation: {method: min_fraction}' (optional 'fraction', default 2/3).")
+    unknown = sorted(set(cfg) - set(_DEFAULT_IMPUTATION))
+    if unknown:
+        raise ValueError(f"imputation: unknown keys {unknown}; allowed: {sorted(_DEFAULT_IMPUTATION)}.")
+    cfg = {**_DEFAULT_IMPUTATION, **{k: v for k, v in cfg.items() if v is not None}}
+    _check_choice(cfg["method"], IMPUTATION_METHODS, "imputation.method")
+    fraction = float(cfg["fraction"])
+    if not 0 < fraction <= 1:
+        raise ValueError(f"imputation.fraction must be in (0, 1], got {fraction}.")
+    return {"method": cfg["method"], "fraction": fraction}
 
-    Features with no observed value are dropped.
+
+def fill_non_detects(normalized: pd.DataFrame, data_type: str, fraction: float = 2 / 3) -> pd.DataFrame:
+    """log2 values with every non-detected value set to ``fraction`` x the lowest detected value of its table.
+
+    ``normalized``: sample-normalized values on the linear scale, NaN (or <= 0) where not detected. A
+    "table" is one acquisition (mx chromatography/polarity, ``_feature_groups``), which has its own
+    detection limit, so each table gets one floor: ``fraction`` x the smallest detected value of any
+    feature in it. The floor is the same in every sample and every feature of the table (no randomness).
+    Features with no detected value are dropped. Returns log2 values."""
+    X = normalized.astype(float)
+    X = X.where(X > 0)
+    keep = X.notna().any(axis=1)
+    if not keep.all():
+        log.info(f"{data_type}: dropped {int((~keep).sum())} features with no detected value.")
+        X = X.loc[keep]
+    values = X.to_numpy(copy=True)
+    for name, mask in _feature_groups(X.index, data_type).items():
+        block = values[mask, :]
+        missing = np.isnan(block)
+        if not missing.any():
+            continue
+        floor = fraction * float(np.nanmin(block))
+        block[missing] = floor
+        values[mask, :] = block
+        log.info(f"{data_type} {name}: {int(missing.sum())} non-detected values ({missing.mean():.1%}) set to "
+                 f"{fraction:.3g} x the lowest detected value = {floor:.4g} (log2 {np.log2(floor):.2f}).")
+    return pd.DataFrame(np.log2(values), index=X.index, columns=X.columns)
+
+
+def effective_library_sizes(counts: pd.DataFrame, size_factors: pd.Series) -> pd.Series:
+    """Effective library size N_j = size_factor_j x geometric mean of the library sizes (column sums).
+
+    With median-of-ratios size factors this is the composition-corrected library size used by
+    edgeR/voom; with ``tic`` it equals the raw library size; with ``none`` it is constant.
     """
-    X = data.where(data > 0)
-    mins = X.min(axis=1)
-    keep = mins.notna()
-    X = X.loc[keep]
-    arr = X.to_numpy()
-    arr = np.where(np.isnan(arr), mins[keep].to_numpy()[:, None], arr)
-    return pd.DataFrame(arr, index=X.index, columns=X.columns)
+    libsize = counts.sum(axis=0).astype(float)
+    if (libsize <= 0).any():
+        raise ValueError(f"Samples with zero total counts: {list(libsize.index[libsize <= 0])}")
+    sf = size_factors.reindex(counts.columns).astype(float)
+    out = sf * float(np.exp(np.log(libsize).mean()))
+    out.index.name = "sample"
+    return out.rename("effective_library_size")
 
 
-# Conversion constant so VST output is on a comparable scale to log2
-_ARCSINH_TO_LOG2 = 1.0 / np.log(2)
+def log2_cpm(counts: pd.DataFrame, effective_library_size: pd.Series) -> pd.DataFrame:
+    """voom log2-counts-per-million: ``log2((count + 0.5) / (N_j + 1) * 1e6)``."""
+    N = effective_library_size.reindex(counts.columns).to_numpy(dtype=float)
+    values = counts.to_numpy(dtype=float)
+    return pd.DataFrame(np.log2((values + 0.5) / (N[None, :] + 1.0) * 1e6),
+                        index=counts.index, columns=counts.columns)
 
 
-def log_transform(
-    data: pd.DataFrame,
-    data_type: str,
-    pseudocount: float = 1.0,
-    transformation_method: str = "auto",
-) -> pd.DataFrame:
-    """Transform size-factor-normalized values to a log-like scale.
-
-    Parameters
-    ----------
-    data : pd.DataFrame
-        Size-factor-normalized values (linear scale).
-    data_type : str
-        One of ``"tx"``, ``"mx"``, ``"px"``.
-    pseudocount : float
-        Added before log2 for ``tx`` when ``transformation_method="log2"``
-        (default 1.0).  Ignored for VST and for ``mx``/``px``.
-    transformation_method : str
-        ``"auto"``  — use the data-type default (``"vst"`` for tx, ``"log2"``
-                      for mx/px).
-        ``"vst"``   — variance-stabilising transform for tx:
-                      ``arcsinh(sqrt(x + pseudocount - 1)) / ln(2)``.
-                      Stabilises variance across the full count range,
-                      including low-count genes where ``log2(x+1)`` still
-                      shows strong mean–variance dependence.  Output is on
-                      an approximately log2 scale for high counts.
-        ``"log2"``  — ``log2(x + pseudocount)`` for tx; ``log2(x)`` for
-                      mx/px (requires strictly positive values after
-                      imputation).
-    """
-    _check_choice(transformation_method, LOG_TRANSFORMS, "transformation_method")
-    if transformation_method == "auto":
-        transformation_method = _DEFAULT_LOG_TRANSFORM[data_type]
-
-    if data_type == "tx":
-        if transformation_method == "vst":
-            # arcsinh(sqrt(x)) / ln(2) — parameter-free VST for Poisson/NB counts.
-            # For large x: arcsinh(sqrt(x)) ≈ log(2*sqrt(x)) ≈ 0.5*log(x) + const,
-            # so output is on a half-log2 scale; dividing by ln(2) keeps it
-            # comparable to log2 units.  pseudocount shifts the argument so that
-            # x=0 maps to arcsinh(sqrt(pseudocount-1)) rather than 0 when pc>1.
-            shifted = data + max(pseudocount - 1.0, 0.0)
-            return pd.DataFrame(
-                np.arcsinh(np.sqrt(shifted.to_numpy(dtype=float))) * _ARCSINH_TO_LOG2,
-                index=data.index,
-                columns=data.columns,
-            )
-        else:  # log2
-            return np.log2(data + pseudocount)
-
-    # mx / px — always log2 after imputation
-    if not (data > 0).all().all():
-        raise ValueError(f"{data_type}: log2 requires strictly positive values; impute first.")
-    return np.log2(data)
+def _group_sample_medians(
+    logm: pd.DataFrame, detected: pd.DataFrame, data_type: str
+) -> Dict[str, Tuple[np.ndarray, pd.Series]]:
+    """Per normalization group: (feature mask, per-sample median of the detected log values)."""
+    det = detected.reindex(index=logm.index, columns=logm.columns).fillna(False).astype(bool)
+    return {name: (mask, logm.loc[mask].where(det.loc[mask]).median(axis=0))
+            for name, mask in _feature_groups(logm.index, data_type).items()}
 
 
 def normalize_and_transform(
@@ -304,52 +335,71 @@ def normalize_and_transform(
     scale: str,
     normalization_method: str = "auto",
     recenter_samples: bool = False,
-    pseudocount: float = 1.0,
-    transformation_method: str = "auto",
-) -> Dict[str, pd.DataFrame]:
-    """Sample normalization, imputation (mx/px) and log transform.
+    imputation: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Sample normalization, transform to log2 and (mx/px) a floor for non-detected values.
 
-    Returns dict with ``normalized`` (linear scale, zeros kept as NaN for mx/px),
-    ``detected`` (boolean observed mask) and ``log`` (analysis-ready log matrix).
+    * tx, linear input: voom log2-CPM, ``log2((count + 0.5) / (N_j + 1) * 1e6)`` with effective
+      library size ``N_j = size_factor_j x geometric mean library size`` (raw input; size factors
+      from ``normalization_method``). Prenormalized linear tx is not re-normalized (unit size factors).
+    * mx/px, linear input: zeros are non-detects; each is set to ``imputation.fraction`` (default 2/3) of
+      the lowest detected value of its table (``fill_non_detects``), then values are log2-transformed.
+    * input already on a log or feature-scaled scale (prenormalized only) is passed through.
 
-    Parameters
-    ----------
-    transformation_method : str
-        ``"auto"`` uses the data-type default (``"vst"`` for tx, ``"log2"`` for
-        mx/px).  ``"vst"`` applies the arcsinh-sqrt variance-stabilising transform
-        to tx data.  ``"log2"`` applies ``log2(x + pseudocount)`` for tx and
-        ``log2(x)`` for mx/px.  Ignored for prenormalized input.
+    ``recenter_samples`` (prenormalized input only) aligns per-sample medians of the detected values,
+    separately for each mx chromatography/polarity group.
+
+    Returns dict with ``normalized`` (linear, size-factor normalized; mx/px zeros kept as NaN),
+    ``detected`` (boolean observed mask), ``log`` (analysis-ready log2 matrix) and
+    ``effective_library_size`` (raw tx only, else None).
     """
+    if recenter_samples and input_state == "raw":
+        raise ValueError(
+            f"{data_type}: recenter_samples is only valid for input_state: prenormalized. Raw input is "
+            "already sample-normalized by normalization_method; set recenter_samples: false."
+        )
     X = data.apply(pd.to_numeric, errors="coerce").astype(float)
+    size_factors = pd.Series(1.0, index=X.columns)
     if input_state == "raw":
-        normalized, _ = normalize_samples(X, normalization_method, data_type)
+        normalized, factors = normalize_samples(X, normalization_method, data_type)
+        size_factors = factors["all"] if data_type == "tx" else size_factors
     else:
         if normalization_method not in ("auto", "none"):
             log.info("Sample normalization is ignored for prenormalized input.")
         normalized = X
 
+    effective_lib = None
     if scale in ("log", "scaled"):
         detected = normalized.notna()
         logm = normalized
     elif data_type == "tx":
-        detected = normalized > 0
-        logm = log_transform(normalized, "tx", pseudocount, transformation_method)
+        detected = X > 0
+        lib = effective_library_sizes(X, size_factors)
+        logm = log2_cpm(X, lib)
+        if input_state == "raw":
+            effective_lib = lib
+            log.info(f"tx: log2-CPM with effective library sizes {lib.min():.4g}-{lib.max():.4g}.")
     else:
+        settings = _imputation_settings(imputation)
         missing_form = normalized.where(normalized > 0)
-        imputed = impute_feature_minimum(missing_form)
-        normalized = missing_form.loc[imputed.index]
+        logm = fill_non_detects(missing_form, data_type, fraction=settings["fraction"])
+        normalized = missing_form.loc[logm.index]
         detected = normalized.notna()
-        logm = log_transform(imputed, data_type, transformation_method=transformation_method)
 
-    medians = logm.median(axis=0)
-    spread = float(medians.max() - medians.min())
+    medians = _group_sample_medians(logm, detected, data_type)
+    spread = max((float(m.max() - m.min()) for _, m in medians.values() if m.notna().any()), default=0.0)
     if recenter_samples:
-        logm = logm.sub(medians - medians.mean(), axis=1)
-        log.info(f"Recentered sample medians (spread was {spread:.2f}).")
+        values = logm.to_numpy(dtype=float, copy=True)
+        for mask, med in medians.values():
+            values[mask, :] -= (med - med.mean()).fillna(0.0).to_numpy()[None, :]
+        logm = pd.DataFrame(values, index=logm.index, columns=logm.columns)
+        log.info(f"Recentered sample medians of detected values per group {list(medians)} "
+                 f"(largest spread was {spread:.2f}).")
     elif input_state == "prenormalized" and spread > 1.0:
         log.warning(f"Per-sample median spread is {spread:.2f} on the log scale; "
                     "consider recenter_samples: true.")
-    return {"normalized": normalized, "detected": detected, "log": logm}
+    return {"normalized": normalized, "detected": detected, "log": logm,
+            "effective_library_size": effective_lib}
 
 
 def variance_score(data: pd.DataFrame) -> pd.Series:
@@ -358,32 +408,6 @@ def variance_score(data: pd.DataFrame) -> pd.Series:
     n_bins = int(min(20, max(1, len(lv) // 50)))
     bins = pd.qcut(data.mean(axis=1).rank(method="first"), n_bins, labels=False)
     return lv - lv.groupby(bins).transform("median")
-
-
-def filter_low_variance(
-    data: pd.DataFrame,
-    method: Optional[str] = "percent",
-    percent: Optional[float] = None,
-    mean_adjusted: bool = True,
-    scale: str = "log",
-    dataset_name: str = "",
-) -> pd.DataFrame:
-    """Remove the lowest-variance ``percent``% of features on the log-scale matrix."""
-    if method in (None, "none") or percent is None:
-        return data
-    if method != "percent":
-        raise ValueError("devariancing method must be 'percent' or 'none'.")
-    if scale == "scaled":
-        log.warning(f"{dataset_name}: data are already feature-scaled; variance filter skipped.")
-        return data
-    score = variance_score(data) if mean_adjusted else data.var(axis=1, ddof=1).fillna(0.0)
-    n_remove = int(np.floor(len(score) * percent / 100.0))
-    if n_remove == 0:
-        return data
-    drop = score.sort_values(kind="mergesort").index[:n_remove]
-    out = data.loc[~data.index.isin(drop)]
-    log.info(f"{dataset_name}: variance filter removed {n_remove} of {data.shape[0]} features.")
-    return out
 
 
 def _groups_to_samples(columns: pd.Index, sample_to_group: Dict[str, Any]) -> Dict[Any, list]:
@@ -395,35 +419,86 @@ def _groups_to_samples(columns: pd.Index, sample_to_group: Dict[str, Any]) -> Di
     return groups
 
 
-def filter_unreliable_features(
-    data: pd.DataFrame,
-    detected: pd.DataFrame,
-    sample_to_group: Dict[str, Any],
-    sd_threshold: Optional[float] = 1.0,
-    majority_fraction: float = 0.5,
-    min_replicates: int = 2,
-    dataset_name: str = "",
-) -> pd.DataFrame:
-    """Drop features whose within-group log-scale SD exceeds ``sd_threshold`` in more than
-    ``majority_fraction`` of the groups in which they are detected in >= ``min_replicates`` samples."""
-    if sd_threshold is None:
+def replicate_outlier_pvalues(data: pd.DataFrame, sample_to_group: Dict[str, Any],
+                              detected: Optional[pd.DataFrame] = None) -> pd.DataFrame:
+    """Per feature, the replicate that departs most from its replicate group and how surprising that is.
+
+    Residuals are taken from each replicate group's mean (``e_j = x_j - mean of j's group``), pooled over
+    all groups. The most outlying replicate has the largest internally studentized residual
+    ``r_j = e_j / (s * sqrt(1 - 1/m_j))`` (``s^2 = RSS / (n - k)``, ``m_j`` observed members of j's group);
+    its externally studentized residual ``t_j = r_j * sqrt((n - k - 1) / (n - k - r_j^2))`` follows Student's
+    t on ``n - k - 1`` df, and ``p`` is its two-sided p-value times the number of replicates that have group
+    mates (Bonferroni; Cook & Weisberg 1982). With one group this is Grubbs' test (Grubbs 1969).
+
+    ``r_j`` depends only on the direction of the residual vector, not on its length or on the group means,
+    so for normal errors the filter is independent of any test of the group means (Bourgon et al. 2010).
+    ``detected`` (observed mask, same shape): a group in which no replicate was detected is consistently
+    absent and is left out, since its values are a floor (mx/px: 2/3 of the table's lowest detected value;
+    tx: set by the library size for zero counts); a non-detected replicate in a group where others were detected stays in, as a disagreement.
+    Missing values and samples without a group are left out; a feature with fewer than 2 residual df
+    gets ``p = 1``. Returns ``sample`` (the most outlying replicate), ``r2`` and ``p`` per feature.
+    """
+    X = data.to_numpy(dtype=float)
+    labels = pd.Series([sample_to_group.get(c) for c in data.columns], dtype=object)
+    codes, uniques = pd.factorize(labels)                     # unlabeled samples get -1
+    n, k = X.shape[1], len(uniques)
+    M = np.zeros((n, max(k, 1)))
+    labeled = np.flatnonzero(codes >= 0)
+    M[labeled, codes[labeled]] = 1.0                          # samples x groups
+    obs = np.isfinite(X) & (codes >= 0)[None, :]
+    if detected is not None:
+        det = detected.reindex(index=data.index, columns=data.columns).fillna(1).to_numpy(dtype=float) > 0
+        obs &= ((det & obs).astype(float) @ M @ M.T) > 0    # the sample's group has a detected replicate
+    Xo = np.where(obs, X, 0.0)
+    count = obs.astype(float) @ M                             # features x groups
+    means = (Xo @ M) / np.where(count > 0, count, 1.0)
+    e = np.where(obs, X - means @ M.T, 0.0)
+    m = count @ M.T                                           # observed members of each sample's group
+    df = obs.sum(axis=1) - (count > 0).sum(axis=1)
+    rss = (e ** 2).sum(axis=1)
+    has_mates = obs & (m >= 2)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        s2 = rss / df
+        r2 = np.where(has_mates, e ** 2 / (s2[:, None] * (1.0 - 1.0 / np.where(m > 0, m, 1.0))), 0.0)
+        r2 = np.nan_to_num(r2, nan=0.0, posinf=0.0)
+        j = r2.argmax(axis=1)
+        r2max = r2[np.arange(len(X)), j]
+        dfe = df - 1.0
+        t2 = np.where(r2max < df, r2max * dfe / (df - r2max), np.inf)
+        p = 2.0 * stats.t.sf(np.sqrt(t2), np.maximum(dfe, 1.0)) * has_mates.sum(axis=1)
+    p = np.where((dfe >= 1) & (rss > 0), np.minimum(p, 1.0), 1.0)
+    return pd.DataFrame({"sample": data.columns[j], "r2": r2max, "p": p}, index=data.index)
+
+
+def filter_replicate_outliers(data: pd.DataFrame, sample_to_group: Dict[str, Any],
+                              alpha: float = DEFAULT_OUTLIER_ALPHA, dataset_name: str = "", *,
+                              detected: Optional[pd.DataFrame] = None) -> pd.DataFrame:
+    """Drop features whose replicates disagree: one replicate departs from its replicate group
+    (:func:`replicate_outlier_pvalues` ``p < alpha``). Runs on the log scale; about ``alpha`` of
+    outlier-free features are removed, whatever the design. Features that are noisy in every replicate
+    alike are kept: the tests already weigh them by their spread, and filtering on the spread itself
+    would bias the tests. A warning names any sample that is the outlying replicate of a large share of
+    the removed features: that points to a problem with the sample (e.g. its normalization), which is
+    better fixed for the sample than by removing features."""
+    if not 0 < alpha < 1:
+        raise ValueError(f"outlier_filter alpha must be in (0, 1), got {alpha}.")
+    groups = _groups_to_samples(data.columns, sample_to_group)
+    if sum(len(s) for s in groups.values()) - len(groups) < 2:
+        log.warning(f"{dataset_name}: too few replicates (fewer than 2 residual degrees of freedom); "
+                    "replicate outlier filter has no effect.")
         return data
-    groups = {g: s for g, s in _groups_to_samples(data.columns, sample_to_group).items()
-              if len(s) >= min_replicates}
-    if not groups:
-        log.warning(f"{dataset_name}: no groups with >= {min_replicates} replicates; replicate filter skipped.")
-        return data
-    det = detected.reindex(index=data.index, columns=data.columns).fillna(True).astype(bool)
-    n_eval = pd.Series(0, index=data.index)
-    n_flag = pd.Series(0, index=data.index)
-    for samples in groups.values():
-        sd = data[samples].std(axis=1, ddof=1)
-        evaluable = det[samples].sum(axis=1) >= min_replicates
-        n_eval += evaluable.astype(int)
-        n_flag += (evaluable & (sd > sd_threshold)).astype(int)
-    drop = (n_flag / n_eval.where(n_eval > 0)) > majority_fraction
-    out = data.loc[~drop.to_numpy()]
-    log.info(f"{dataset_name}: replicate filter removed {int(drop.sum())} of {data.shape[0]} features.")
+    res = replicate_outlier_pvalues(data, sample_to_group, detected)
+    drop = (res["p"] < alpha).to_numpy()
+    out = data.loc[~drop]
+    log.info(f"{dataset_name}: outlier filter removed {int(drop.sum())} of {data.shape[0]} features with one "
+             f"replicate departing from its replicate group (Grubbs-type test, alpha={alpha:g}; "
+             f"{len(groups)} groups, {data.shape[1]} samples).")
+    share = res.loc[drop, "sample"].value_counts() / max(int(drop.sum()), 1)
+    for sample, frac in share[(share > OUTLIER_SAMPLE_SHARE_WARN) & (drop.sum() >= 20)].items():
+        log.warning(f"{dataset_name}: sample '{sample}' is the outlying replicate in {frac:.0%} of the "
+                    f"{int(drop.sum())} removed features. A shift of the whole sample (e.g. its size factor or "
+                    "library size) removes features that are fine in every other sample: check the sample, and "
+                    "consider fixing its normalization or removing it from the link table.")
     return out
 
 
@@ -445,10 +520,27 @@ def zscore_samples(data: pd.DataFrame, robust: bool = False) -> pd.DataFrame:
 def condition_profiles(
     data: pd.DataFrame, sample_to_group: Dict[str, Any], robust: bool = False
 ) -> pd.DataFrame:
-    """Group medians on the log scale, then per-feature z-scored across conditions."""
+    """Group medians on the log scale, then per-feature z-scored across conditions.
+
+    Needs at least ``MIN_UNPAIRED_CONDITIONS`` conditions; warns below ``RECOMMENDED_UNPAIRED_CONDITIONS``.
+    """
     groups = _groups_to_samples(data.columns, sample_to_group)
-    if len(groups) < 2:
-        raise ValueError(f"Need at least 2 conditions to build condition profiles; found {len(groups)}.")
+    k = len(groups)
+    if k < MIN_UNPAIRED_CONDITIONS:
+        raise ValueError(
+            f"replicate_pairing: unpaired needs at least {MIN_UNPAIRED_CONDITIONS} conditions (link-table "
+            f"'group' values); found {k}. Each feature profile is z-scored across the condition medians, "
+            "which leaves k - 2 degrees of freedom (k = 2: every feature is +-0.707; k = 3: every profile "
+            "lies on one circle), so correlations and groupings of features are meaningless. Use "
+            "replicate_pairing: paired if samples are matched across data types, or add conditions."
+        )
+    if k < RECOMMENDED_UNPAIRED_CONDITIONS:
+        log.warning(
+            f"replicate_pairing: unpaired with only {k} conditions: each feature profile has {k} values "
+            f"({k - 2} degrees of freedom after z-scoring), so strong feature-feature correlations arise by "
+            f"chance. At least {RECOMMENDED_UNPAIRED_CONDITIONS} conditions are recommended; interpret "
+            "feature groups cautiously."
+        )
     profiles = pd.DataFrame({str(g): data[s].median(axis=1) for g, s in sorted(groups.items(), key=lambda kv: str(kv[0]))})
     return zscore_samples(profiles, robust=robust)
 
@@ -459,7 +551,7 @@ def represent(
     sample_to_group: Optional[Dict[str, Any]] = None,
     robust: bool = False,
 ) -> pd.DataFrame:
-    """paired -> per-sample z-scores; unpaired -> per-condition z-scored medians."""
+    """Per-feature z-scores: across samples (paired) or across condition medians (unpaired)."""
     _check_choice(pairing, PAIRINGS, "replicate_pairing")
     if pairing == "paired":
         return zscore_samples(data, robust=robust)
@@ -514,50 +606,32 @@ def run_filter(data: pd.DataFrame, input_state: str, params: Dict[str, Any], dat
 
 def run_normalize(
     data: pd.DataFrame, data_type: str, input_state: str, scale: str, params: Dict[str, Any]
-) -> Dict[str, pd.DataFrame]:
+) -> Dict[str, Any]:
     return normalize_and_transform(
         data, data_type, input_state, scale,
         normalization_method=params.get("normalization_method", "auto"),
         recenter_samples=bool(params.get("recenter_samples", False)),
-        pseudocount=float(params.get("pseudocount", 1.0)),
-        transformation_method=params.get("transformation_method", "auto"),
+        imputation=params.get("imputation"),
     )
 
 
-def run_devariance(data: pd.DataFrame, scale: str, params: Dict[str, Any], dataset_name: str = "") -> pd.DataFrame:
-    step = params.get("devariancing", {}) or {}
-    p = step.get("params", {}) or {}
-    log.info(f"Running devariance stage for dataset: {dataset_name} with scale: {scale}")
-    log.info(f"Starting dataset: {data.shape[0]} features and {data.shape[1]} samples")
-    devarianced_data = filter_low_variance(
-        data, method=step.get("method", "none"), percent=p.get("value"),
-        mean_adjusted=bool(p.get("mean_adjusted", True)), scale=scale, dataset_name=dataset_name,
-    )
-    log.info(f"Devarianced dataset: {devarianced_data.shape[0]} features and {devarianced_data.shape[1]} samples")
-    return devarianced_data
-
-
-def run_replicate_filter(
-    data: pd.DataFrame, detected: pd.DataFrame, sample_to_group: Dict[str, Any],
-    params: Dict[str, Any], dataset_name: str = "",
-) -> pd.DataFrame:
-    step = params.get("replicate_handling", {}) or {}
-    if step.get("method", "none") in (None, "none"):
+def run_outlier_filter(data: pd.DataFrame, params: Dict[str, Any], sample_to_group: Dict[str, Any],
+                       dataset_name: str = "", *, detected: Optional[pd.DataFrame] = None) -> pd.DataFrame:
+    step = params.get("outlier_filter", {}) or {}
+    method = step.get("method", "none")
+    if method in (None, "none"):
         return data
-    if step["method"] != "sd":
-        raise ValueError("replicate_handling method must be 'sd' or 'none'.")
+    _check_choice(method, OUTLIER_FILTER_METHODS, "outlier_filter.method")
     p = step.get("params", {}) or {}
-    log.info(f"Running replicate filter stage for dataset: {dataset_name}")
+    log.info(f"Running outlier filter stage for dataset: {dataset_name}")
     log.info(f"Starting dataset: {data.shape[0]} features and {data.shape[1]} samples")
-    replicate_filtered_data = filter_unreliable_features(
-        data, detected, sample_to_group,
-        sd_threshold=p.get("sd_threshold", 1.0),
-        majority_fraction=float(p.get("majority_fraction", 0.5)),
-        min_replicates=int(p.get("min_replicates", 2)),
-        dataset_name=dataset_name,
+    outlier_filtered_data = filter_replicate_outliers(
+        data, sample_to_group,
+        alpha=float(p.get("alpha", DEFAULT_OUTLIER_ALPHA)),
+        dataset_name=dataset_name, detected=detected,
     )
-    log.info(f"Replicate filtered dataset: {replicate_filtered_data.shape[0]} features and {replicate_filtered_data.shape[1]} samples")
-    return replicate_filtered_data
+    log.info(f"Outlier filtered dataset: {outlier_filtered_data.shape[0]} features and {outlier_filtered_data.shape[1]} samples")
+    return outlier_filtered_data
 
 
 def preprocess_dataset(
@@ -568,19 +642,21 @@ def preprocess_dataset(
     sample_to_group: Dict[str, Any],
     dataset_name: str = "",
 ) -> Dict[str, Any]:
-    """Run stages 1-6 and return every intermediate matrix plus the input report."""
+    """Run the per-dataset stages (filter, normalize, outlier_filter) and return every intermediate
+    matrix plus the input report. Only the outlier filter reads the replicate groups, and only through
+    the residuals from the group means, which the tests of the group means do not depend on."""
     report = inspect_input(data, data_type, input_state)
     scale = report["detected_scale"]
     filtered = run_filter(data, input_state, params, dataset_name)
     result = run_normalize(filtered, data_type, input_state, scale, params)
-    devarianced = run_devariance(result["log"], scale, params, dataset_name)
-    replicate_filtered = run_replicate_filter(devarianced, result["detected"], sample_to_group, params, dataset_name)
+    outlier_filtered = run_outlier_filter(result["log"], params, sample_to_group, dataset_name,
+                                          detected=result["detected"])
     return {
         "report": report,
         "filtered": filtered,
         "normalized": result["normalized"],
         "detected": result["detected"],
         "log": result["log"],
-        "devarianced": devarianced,
-        "replicate_filtered": replicate_filtered,
+        "effective_library_size": result["effective_library_size"],
+        "outlier_filtered": outlier_filtered,
     }
