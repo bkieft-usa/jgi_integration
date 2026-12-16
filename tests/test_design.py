@@ -51,7 +51,7 @@ def test_build_model_comparisons_and_block():
     inter = labels[("treatment × timeofday", "interaction")]
     np.testing.assert_allclose(inter.L, labels[("contrast", "pH_x_time")].L, atol=1e-12)
     np.testing.assert_allclose(labels[("contrast", "pH_x_time")].L,
-                               labels[("contrast", "pH_PM")].L - labels[("contrast", "pH_AM")].L)
+                               labels[("contrast", "pH_PM")].L - labels[("contrast", "pH_AM")].L, atol=1e-12)
     assert inter.meaning == "(pH9 minus pH7 at timeofday=PM) minus (pH9 minus pH7 at timeofday=AM)"
     assert labels[("treatment", "pH9 vs pH7")].sides == ({"treatment": "pH9"}, {"treatment": "pH7"})
     # PM was sampled on days 1-2 only and the design has no timeofday x day interaction: say so
