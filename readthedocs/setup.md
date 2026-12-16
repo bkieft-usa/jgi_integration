@@ -235,7 +235,7 @@ docker build -t ghcr.io/bkieft-usa/jgi-integration:dev -f docker/Dockerfile-dev 
 tar -czhf <project>_project_data.tar.gz project_data
 ```
 
-Everything in the folder is included, so package a clean copy: without `input_data/dev/` and with an empty `output_data/`.
+Everything in the folder is included, so package a clean copy: without `input_data/dev/` and with an empty `output_data/`. To send a project with finished example runs to a collaborator on a Mac, follow [share_guide.md](share_guide.md).
 
 ## **Step 3: Generate the Results**
 

@@ -2,7 +2,7 @@
 
 ## Overview
 
-This document describes the options currently read from `analysis.yml`. The active configuration controls replicate representation, feature selection, feature grouping, shared latent factors, and the term filters of the explorer's enrichment and set tests. The workflow creates a separate analysis output directory for each analysis configuration, while reusing the data-processing results.
+This document describes the options currently read from `analysis.yml`. The active configuration controls replicate representation, feature selection, feature grouping, shared latent factors, and the term filters of the explorer's Knowledge Group tests. The workflow creates a separate analysis output directory for each analysis configuration, while reusing the data-processing results.
 
 ## Table of Contents
 - [Configuration](#configuration)
@@ -10,7 +10,7 @@ This document describes the options currently read from `analysis.yml`. The acti
 - [Feature Selection](#feature-selection)
 - [Feature Grouping](#feature-grouping)
 - [Shared Latent Factors](#shared-latent-factors)
-- [Pathway Enrichment](#pathway-enrichment)
+- [Knowledge Group Filters](#knowledge-group-filters)
 - [Configuration Example](#configuration-example)
 
 ## Configuration
@@ -93,27 +93,21 @@ Configuration path: `analysis.latent_factors`. The `latent_factors` stage (`anal
 
 When the block is left out of `analysis.yml`, these defaults apply and the analysis hash does not change.
 
-## Pathway Enrichment
+## Knowledge Group Filters
 
-Configuration path: `analysis.pathway_enrichment`. These keys define which terms the explorer tests. The enrichment test runs when the explorer bundle is built (`build_explorer` stage), not in a stage of its own. It tests every data-driven group against **every annotation type** in the feature annotation table:
+Configuration path: `analysis.pathway_enrichment`. These keys decide which terms (Knowledge Groups) the explorer uses, for **every annotation type** in the feature annotation table:
 - the two shared layers: KEGG pathway, module and reaction; ModelSEED reaction, MetaCyc pathway and SEED subsystem;
 - GO, InterPro, protein domains and KOG;
 - each dataset's other term columns: KO, COG, KEGG BRITE, EC, ClassyFire and NPClassifier classes.
 
-Results are in `explorer/enrichment.parquet`, listed on each group's page and marked on each term's page. The same term filters also decide which terms get a coherence score and a spread over the groups (descriptive, on the Knowledge-to-Data Comparison page; see [explorer.md](explorer.md#q5-do-the-terms-co-vary-in-the-data-and-how-do-they-spread-over-the-groups)).
-
-**The test.** For one term and one group, the number of the group's annotated features that carry the term is compared with what group membership at random would give, **separately within each data type**. Within data type *s*, the count is hypergeometric with *N*<sub>s</sub> annotated features of that type, *K*<sub>s</sub> of them carrying the term and *n*<sub>s</sub> of them in the group; the p-value is the exact probability that the sum over data types reaches the observed count (the per-type distributions are convolved), and the fold enrichment is the observed count over the sum of the per-type expectations. For single-data-type annotations this is the ordinary one-sided hypergeometric test. Stratifying matters because groups are often dominated by one data type (transcripts cluster with transcripts) and so are terms (a GO term holds only genes): an unstratified test calls such pairs "enriched" from composition alone. Benjamini–Hochberg correction is applied within each annotation type, over every term × group pair that could share a feature (pairs that share none count as p = 1). Correcting only over the pairs that do share features would let the outcome choose the family, and single shared features between small terms and small groups would look significant. An enrichment that rests on two or three shared features is weak evidence even when significant.
-
-**What is counted.** The background is the grouped features annotated with the type (unannotated features carry no information about a term). HDBSCAN `noise` and WGCNA `grey` features stay in the background but are never tested as a group. Features that measure the same compound (the same `mx_compound_key`, typically one metabolite seen in several chromatography/polarity modes) count once, through one representative: the best library match, ties broken by the higher mean abundance. Without this, one compound detected three times makes every pathway that contains it look enriched.
+They apply when the explorer bundle is built (`build_explorer` stage) to every term analysis: the competitive set tests of terms (camera), the coherence test (do a term's features co-vary more than random features?), the enrichment test (are a term's grouped features concentrated in one Data Group?), and the counts of each term's features per Data Group on each Data Group's page (see [explorer.md](explorer.md#q5-do-the-knowledge-groups-co-vary-in-the-data-and-are-their-grouped-features-concentrated-in-one-data-group)). Features that measure the same compound (the same `mx_compound_key`, typically one metabolite seen in several chromatography/polarity modes) count once in all of them, through one representative: the best library match, ties broken by the higher mean abundance. The smallest term tested is `min_set_size` in `explorer.yml`.
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `exclude_global_maps` | `true` | Excludes the KEGG global/overview maps (`map011xx`/`map012xx`, e.g. `map01100` Metabolic pathways). They contain most metabolic features and would otherwise dominate. Only KEGG maps match; ModelSEED, MetaCyc and SEED terms are never excluded by this key. The explorer's set tests of terms use the same term filter (this key and `max_term_fraction`). |
-| `min_features_per_pathway` | `2` | Minimum number of grouped, annotated features for a term to be tested. |
-| `min_features_per_group` | `2` | Minimum number of features in a group (compounds counted once) for it to be tested. |
-| `max_term_fraction` | `0.25` | Terms that hold more than this share of the annotated features of their type (root-like terms such as "metabolic process") are not tested; `null` keeps all. |
+| `exclude_global_maps` | `true` | Excludes the KEGG global/overview maps (`map011xx`/`map012xx`, e.g. `map01100` Metabolic pathways). They contain most metabolic features and would otherwise dominate. Only KEGG maps match; ModelSEED, MetaCyc and SEED terms are never excluded by this key. |
+| `max_term_fraction` | `0.25` | Terms that hold more than this share of the annotated features of their type (root-like terms such as "metabolic process") are not used; `null` keeps all. |
 
-The heatmap keys of the former `enrich` stage are no longer used: `alpha`, `bipartite_only`, `top_n`, `rank_by`, `selected_pathways`, the `trend_*` keys, `label_max_chars` and `missing_token`. A configuration that still sets them runs normally, with a warning listing them. Delete them when convenient. They are part of the analysis hash, so deleting them starts a new analysis directory.
+Other keys are no longer used: `min_features_per_pathway` and `min_features_per_group` (of the former over-representation test), and the heatmap keys of the former `enrich` stage (`alpha`, `bipartite_only`, `top_n`, `rank_by`, `selected_pathways`, the `trend_*` keys, `label_max_chars` and `missing_token`). A configuration that still sets them runs normally, with a warning listing them. Delete them when convenient. They are part of the analysis hash, so deleting them starts a new analysis directory.
 
 ## Feature Annotation
 
@@ -170,7 +164,5 @@ analysis:
     n_restarts: 5
   pathway_enrichment:
     exclude_global_maps: true
-    min_features_per_pathway: 2
-    min_features_per_group: 2
     max_term_fraction: 0.25
 ```

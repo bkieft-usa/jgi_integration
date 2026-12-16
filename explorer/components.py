@@ -2,24 +2,29 @@
 from __future__ import annotations
 
 from typing import Dict, List, Optional
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote
 
 import dash_ag_grid as dag
 import dash_bootstrap_components as dbc
 import numpy as np
 import pandas as pd
-from dash import ctx, dcc, html
+from dash import Input, Output, ctx, dcc, html, no_update
 
 # Columns whose cells navigate when clicked: column -> (route, query key)
 NAV_COLUMNS = {
     "feature_id": ("/feature", "id"),
     "group": ("/groups", "group"),
-    "top_group": ("/groups", "group"),
+    "enrichment_group": ("/groups", "group"),
+    "enriched_in": ("/groups", "group"),
     "entity_id": ("/terms", "term"),
     "factor": ("/factors", "factor"),
 }
+DEFAULT_HEADERS = {"group": "Data Group", "dtype": "data type"}   # when a column spec gives none
+TERM_COLUMNS = {"entity_id"}   # term keys ann_type::term_id, shown as the term ID
 # Columns whose cells start an action in their page when clicked (styled like links)
 ACTION_COLUMNS = {"context"}
+# What a bait / search kind is called in the UI
+KIND_LABEL = {"feature": "feature", "group": "Data Group", "term": "Knowledge Group"}
 
 
 def href(route: str, **params) -> str:
@@ -38,8 +43,55 @@ def page_header(title: str, help_text: str, extra=None) -> html.Div:
     ])
 
 
+# ---- subtabs: the views of one tab, under its title and help ---------------------------------------------
+# A plot drawn while its subtab is hidden has no size to fit and no text to measure (its width falls back to
+# 700 px and its legend and margins are placed wrongly). When a subtab comes into view, each such plot (its drawn
+# width differs from its container's) is resized and redrawn; plots drawn in view are left alone.
+_RESIZE_SHOWN_PLOTS = """
+function(active) {
+    setTimeout(function () {
+        if (!window.Plotly) { return; }
+        document.querySelectorAll('.tab-pane.active .js-plotly-plot').forEach(function (g) {
+            const drawn = g._fullLayout && g._fullLayout.width;
+            if (drawn && Math.abs(g.getBoundingClientRect().width - drawn) > 1) {
+                window.Plotly.Plots.resize(g).then(function () { window.Plotly.redraw(g); });
+            }
+        });
+    }, 30);
+    return window.dash_clientside.no_update;
+}
+"""
+
+
+def subtabs(id_: str, tabs: List[tuple], active: str) -> dbc.Tabs:
+    """A tab's views as subtabs: ``tabs`` = ``[(tab_id, label, children), ...]``; ``active`` opens first. The
+    active subtab is remembered for the session; each page also opens the subtab that the URL asks for
+    (``tab=<tab_id>``) or that shows the item it opens (see ``subtab_for``)."""
+    return dbc.Tabs([dbc.Tab(children, label=label, tab_id=tid) for tid, label, children in tabs],
+                    id=id_, active_tab=active, className="subtabs mb-3")
+
+
+def subtab_for(query, tab_ids, opens: Optional[Dict[str, str]] = None, otherwise=no_update):
+    """The subtab a URL query (the search string, or its parsed parameters) opens: ``tab=<id>`` when it names one
+    of ``tab_ids``; else the subtab of the first query key in ``opens`` (``{key: tab_id}``, e.g.
+    ``{"group": "viz"}``) that has a value; else ``otherwise`` (by default no change: the remembered subtab)."""
+    params = query if isinstance(query, dict) else \
+        {k: v[0] for k, v in parse_qs((query or "").lstrip("?")).items()}
+    if params.get("tab") in tab_ids:
+        return params["tab"]
+    for key, tab in (opens or {}).items():
+        if params.get(key):
+            return tab
+    return otherwise
+
+
+def register_subtabs(app, id_: str) -> None:
+    """Resize the plots of a subtab when it comes into view."""
+    app.clientside_callback(_RESIZE_SHOWN_PLOTS, Output(id_, "className"), Input(id_, "active_tab"))
+
+
 # Controls remember their values for the browser session (Dash persistence); "Reset tab" clears them.
-# Find Co-varying Features keeps its selections in the URL instead (restored when the tab is reopened):
+# Discover Relationships keeps its selections in the URL instead (restored when the tab is reopened):
 # a remembered edit would otherwise replace the bait that a "Use this … as bait" button sends.
 PERSIST = {"persistence": True, "persistence_type": "session"}
 NOT_PERSISTED = {"global-search", "reset-tab", "dc-type", "dc-bait", "dc-show", "dc-dtype", "dc-abs", "dc-var"}
@@ -62,12 +114,11 @@ def persist_tree(component) -> None:
 
 
 def bait_button(kind: str, key: str) -> dbc.Button:
-    """'Use this feature / grouping as bait': opens Find Co-varying Features with ``kind:key``
+    """'Use this feature / grouping as bait': opens Discover Relationships with ``kind:key``
     (feature, group or term) as the bait."""
-    what = "feature" if kind == "feature" else "grouping"
-    return dbc.Button(f"Use this {what} as bait", href=href("/discovery", bait=f"{kind}:{key}"), size="sm",
-                      color="primary", outline=True, className="text-nowrap",
-                      title="Open Find Co-varying Features with this as the bait: rank every feature by how closely "
+    return dbc.Button(f"Use this {KIND_LABEL.get(kind, kind)} as bait", href=href("/discovery", bait=f"{kind}:{key}"),
+                      size="sm", color="primary", outline=True, className="text-nowrap",
+                      title="Open Discover Relationships with this as the bait: rank every feature by how closely "
                             "it follows this profile")
 
 
@@ -97,7 +148,8 @@ def fmt_p(p) -> str:
 
 
 def _col_def(field: str, header: Optional[str] = None, kind: Optional[str] = None, width: Optional[int] = None) -> Dict:
-    d: Dict = {"field": field, "headerName": header or field.replace("_", " "), "filter": True}
+    d: Dict = {"field": field, "headerName": header or DEFAULT_HEADERS.get(field, field.replace("_", " ")),
+               "filter": True}
     if kind == "p":
         d.update(valueFormatter={"function": "params.value == null ? '' : (params.value < 0.001 ? "
                                              "d3.format('.1e')(params.value) : d3.format('.3f')(params.value))"},
@@ -105,24 +157,35 @@ def _col_def(field: str, header: Optional[str] = None, kind: Optional[str] = Non
     elif kind == "num":
         d.update(valueFormatter={"function": "params.value == null ? '' : d3.format('.3~f')(params.value)"},
                  filter="agNumberColumnFilter", type="numericColumn")
+    elif kind == "pct":
+        d.update(valueFormatter={"function": "params.value == null ? '' : d3.format('.0%')(params.value)"},
+                 filter="agNumberColumnFilter", type="numericColumn")
     elif kind == "int":
         d.update(filter="agNumberColumnFilter", type="numericColumn")
+    elif kind == "wrap":            # long text wraps within the cell and the row grows, instead of being cut
+        d.update(wrapText=True, autoHeight=True, cellStyle={"lineHeight": "1.4", "paddingTop": "8px",
+                                                            "paddingBottom": "8px", "wordBreak": "normal"})
     if field in NAV_COLUMNS or field in ACTION_COLUMNS:
         d["cellClass"] = "nav-cell"
-        if field == "entity_id":
+        if field in TERM_COLUMNS:
             d["valueFormatter"] = {"function": "params.value ? params.value.split('::').slice(1).join('::') : ''"}
-            d["headerName"] = header or "term"
+            d["headerName"] = header or "Knowledge Group"
+    # wide enough for the header's longest word (a very short header whole) beside the filter icon, so long
+    # headers wrap between words
+    head = str(d["headerName"])
+    word = int(7.5 * max(max((len(w) for w in head.split()), default=0), len(head) if len(head) <= 6 else 0) + 56)
     if isinstance(width, (int, float)) and width:
-        d["width"] = width
+        d["width"] = max(int(width), word)
     else:
         d["flex"] = 1
-        d["minWidth"] = 110
+        d["minWidth"] = max(110, word)
     return d
 
 
 def grid(grid_id: str, df: pd.DataFrame, columns: List, height: int = 420, export_name: str = "table",
          row_id: Optional[str] = None, select_header: Optional[str] = None) -> html.Div:
-    """Sortable/filterable table. ``columns``: ``field`` or ``(field, header, kind[, width])`` tuples.
+    """Sortable/filterable table. ``columns``: ``field`` or ``(field, header, kind[, width])`` tuples; ``kind``
+    is ``p``, ``num``, ``pct``, ``int`` (number formats), ``wrap`` (text that wraps) or None.
     ``row_id``: a column of unique keys (sent with the data, not shown) that ``cellClicked`` reports as
     ``rowId``, so a callback can tell which row was clicked whatever the sort order.
     ``select_header``: adds a first, pinned column of checkboxes with this header; the ticked rows are
@@ -155,7 +218,8 @@ def grid(grid_id: str, df: pd.DataFrame, columns: List, height: int = 420, expor
         dag.AgGrid(
             id={"type": "nav-grid", "id": grid_id},
             rowData=data, columnDefs=defs,
-            defaultColDef={"sortable": True, "resizable": True, "floatingFilter": False},
+            defaultColDef={"sortable": True, "resizable": True, "floatingFilter": False,
+                           "wrapHeaderText": True, "autoHeaderHeight": True},   # long headers wrap, not cut
             dashGridOptions=options,
             csvExportParams={"fileName": f"{export_name}.csv"},
             style={"height": f"{height}px"},
@@ -178,20 +242,26 @@ def dropdown(id_, options, value=None, placeholder=None, clearable=False, multi=
                         style=style or {"minWidth": "200px"}, **kw)
 
 
-def profile_controls(b, prefix: str, params: Optional[Dict] = None) -> html.Div:
+PROFILE_CONTROL_PX = 180
+
+
+def profile_controls(b, prefix: str, params: Optional[Dict] = None, extra: Optional[List] = None) -> html.Div:
     """"Metadata variable" and "Split by" dropdowns (``<prefix>-var``, ``<prefix>-split``) for a profile
-    plot. ``params`` (the URL query) may preset both, e.g. when an interaction is opened from
-    Feature-Metadata Associations, so the two factors are seen together."""
+    plot, then any ``extra`` controls in the same row (so all sit on one line). ``params`` (the URL query)
+    may preset both, e.g. when an interaction is opened from the Experimental Design Significance tab, so the two
+    factors are seen together."""
     params = params or {}
     opts = b.plot_variable_options()
     vals = [o["value"] for o in opts]
     var = params.get("var") if params.get("var") in vals else (vals[0] if vals else None)
     sopts = b.split_variable_options()
     split = params.get("split") if params.get("split") in {o["value"] for o in sopts} else None
+    narrow = {"minWidth": f"{PROFILE_CONTROL_PX}px"}     # three fit in one row of a half-width card
     return html.Div([
-        labeled("Metadata variable", dropdown(f"{prefix}-var", opts, var)),
+        labeled("Metadata variable", dropdown(f"{prefix}-var", opts, var, style=narrow)),
         labeled("Split by (a second variable)", dropdown(f"{prefix}-split", sopts, split, clearable=True,
-                                                         placeholder="none")),
+                                                         placeholder="none", style=narrow)),
+        *(extra or []),
     ], className="controls")
 
 
@@ -212,8 +282,8 @@ def spanning_switch(id_: str, b, label: str, value: bool = False) -> html.Div:
     """Switch that keeps only the groups and terms with features of more than one data type. Hidden (and
     off) when the run has one data type."""
     return html.Div(dbc.Switch(id=id_, label=label, value=value and len(b.dtypes) > 1, className="mb-1 small"),
-                    title="A group or term spans data types when its features come from more than one data type; "
-                          "the features per data type are shown next to its name.",
+                    title="A Data Group or Knowledge Group spans data types when its features come from more than one "
+                          "data type; the features per data type are shown next to its name.",
                     style={} if len(b.dtypes) > 1 else {"display": "none"})
 
 
@@ -334,7 +404,7 @@ def _molecular_panel(b, fid, highlight, theme, prefix, r, highlight_label) -> ht
             tab["r"] = r.reindex(tab["feature_id"]).to_numpy()
         tab = tab.assign(_direct=tab["cosine"].notna()).sort_values(["_direct", "cosine"], ascending=[False, False])
     cols = [("feature_id", None, None, 190), ("display_name", "name"), ("formula", "predicted formula", None, 130),
-            ("delta_mz", "Δm/z", "num", 90), ("cosine", "cosine (direct)", "num", 120), ("group", None, None, 110),
+            ("delta_mz", "Δm/z", "num", 90), ("cosine", "cosine (direct)", "num", 120), ("group", "Data Group", None, 110),
             ("annotated", None, None, 95), (highlight_label, None, None, 120)] + ([("r", "r", "num", 70)] if r is not None
                                                                                   else [])
     legend = _legend(theme, [("highlight", highlight_label), ("data", "other features")],
@@ -370,7 +440,7 @@ def _locus_panel(b, fid, highlight, theme, prefix, r, highlight_label) -> html.D
         bits = [f"<b>{g.feature_id if g.in_data else g.gene_id}</b>", str(g.label),
                 f"{g.seqid}:{int(g.start):,}–{int(g.end):,} ({g.strand})"]
         if g.in_data:
-            bits.append(f"group: {g.group}" if isinstance(g.group, str) else "not grouped")
+            bits.append(f"Data Group: {g.group}" if isinstance(g.group, str) else "not grouped")
             bits.append("annotated" if g.annotated else "unannotated")
             if r is not None and pd.notna(getattr(g, "r", np.nan)):
                 bits.append(f"r with bait: {g.r:.2f}")
@@ -386,7 +456,7 @@ def _locus_panel(b, fid, highlight, theme, prefix, r, highlight_label) -> html.D
     tab = tab.drop(columns=["feature_id"]).rename(columns={"feature": "feature_id"})
     cols = [("offset", "genes from it", "int", 110), ("feature_id", None, None, 170), ("gene", "gene ID", None, 150),
             ("label", "name / product"), ("strand", None, None, 75), ("start", None, "int", 105),
-            ("end", None, "int", 105), ("in_data", "in data", None, 85), ("group", None, None, 110),
+            ("end", None, "int", 105), ("in_data", "in data", None, 85), ("group", "Data Group", None, 110),
             ("annotated", None, None, 95), (highlight_label, None, None, 120)] + \
         ([("r", "r", "num", 70)] if r is not None else [])
     w = b.genomic_window

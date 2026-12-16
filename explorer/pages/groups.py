@@ -1,22 +1,25 @@
-"""Data-driven groupings: the full feature network, then zoom into one group's biology."""
+"""Data-driven groupings: the full feature network, then zoom into one group's biology; with none picked, the
+enrichment leaderboard (Knowledge Groups whose grouped features are concentrated in one Data Group)."""
 from __future__ import annotations
 
 from urllib.parse import parse_qs
 
 import dash_bootstrap_components as dbc
 import dash_cytoscape as cyto
+import numpy as np
 import pandas as pd
-from dash import Input, Output, State, dcc, html, no_update
+from dash import Input, Output, State, html, no_update
 
 from explorer import components as ui
 from explorer import figures as fg
 from explorer import theme as th
-from explorer.data import contrast_label
+from explorer import term_tests as kt
+from explorer.data import SET_TEST_LABEL, contrast_label
 from tools.explorer_bundle import network as net
 
 
 def set_test_table(b, entity_type, entity_id, variables, grid_id, export_name):
-    """The set test of one group (fry) or term (camera) for every one-df comparison; comparisons involving
+    """The set test of one group (self-contained) or term (competitive) for every one-df comparison; comparisons involving
     the plotted variables (``variables``: the plotted and split-by variables) only, when there are any."""
     a = b.associations_for(entity_type, entity_id)
     if a.empty:
@@ -25,51 +28,42 @@ def set_test_table(b, entity_type, entity_id, variables, grid_id, export_name):
     involves = a["variable"].map(lambda v: bool(wanted & set(v.split(" × "))))
     if involves.any():
         a = a[involves]
-    a = a.sort_values("p")
-    caption = ("fry on the experimental design, one test per comparison (see Methods). The profile above is the "
-               "group's eigengene, a display of the members' shared pattern; the test uses the members' per-sample "
-               "log2 data." if entity_type == "group" else
-               "camera on the experimental design, one test per comparison (see Methods). The profile is the term's "
-               "eigengene, a display only; the test uses the members' per-sample log2 data.")
+    a = a.sort_values("p").assign(test=lambda d: d["test"].map(SET_TEST_LABEL).fillna(d["test"]))
+    caption = ("Self-contained set test on the experimental design (do the members move together?), one test per "
+               "comparison (see Methods). The profile above is the Data Group's eigengene, a display of the members' "
+               "shared pattern; the test uses the members' per-sample log2 data." if entity_type == "group" else
+               "Competitive set test on the experimental design (do its features respond more than the other "
+               "features of their data type?), one test per comparison (see Methods). The profile is the Knowledge "
+               "Group's eigengene, a display only; the test uses the members' per-sample log2 data.")
     return html.Div([html.Div(caption, className="small text-secondary mb-1"),
                      ui.grid(grid_id, a, [("variable", None, None, 120), ("comparison", None, None, 200),
-                                          ("test", None, None, 100), ("dtype", "data type", None, 90),
+                                          ("test", None, None, 190), ("dtype", "data type", None, 90),
                                           ("n", "features", "int", 80), ("effect", "mean log2 FC", "num", 110),
                                           ("padj", "padj", "p", 80)], height=320, export_name=export_name)])
 
 MAX_WITHIN = 300
+MAX_TERM_BARS = 20       # Knowledge Groups drawn per annotation type in a Data Group's annotations tab
+MIN_TERM_MEMBERS = 2     # members a Knowledge Group needs in a Data Group to be listed in its table
 MAX_WITHIN_EDGES = 1500   # a denser within-group network is slow to lay out and unreadable
 N_COLORED_GROUPS = 8
+MAX_ENRICHED_LISTED = 12  # Knowledge Groups named in a Data Group's enrichment note; the table lists them all
 
 
 def _selected(search) -> str | None:
     return parse_qs((search or "").lstrip("?")).get("group", [None])[0]
 
 
-def _members_per_dtype(b, members, terms: pd.DataFrame) -> pd.DataFrame:
-    """For each (ann_type, term_id) in ``terms``: the group members (``members``: feature IDs) carrying it,
-    per data type (columns ``k_tx``, ``k_mx``, ...)."""
-    cols = [f"k_{d}" for d in b.dtypes]
-    sub = b.ann[b.ann["feature_id"].isin(members)].merge(terms.drop_duplicates(), on=["ann_type", "term_id"])
-    if sub.empty:
-        return pd.DataFrame(columns=["ann_type", "term_id"] + cols)
-    sub = sub.drop_duplicates(["ann_type", "term_id", "feature_id"])
-    sub = sub.assign(dtype=sub["feature_id"].map(b.features["dtype"]))
-    out = sub.groupby(["ann_type", "term_id", "dtype"]).size().unstack(fill_value=0)
-    out = out.reindex(columns=b.dtypes, fill_value=0).add_prefix("k_").reset_index()
-    return out
-
-
 def _network_caption(b) -> str:
     n = b.manifest.get("network", {})
     if b.network_kind == "real":
         return (f"The run's own {b.network_name} ({n.get('n_nodes', 0):,} features, {n.get('n_edges', 0):,} edges): "
-                "these edges are what defined the groups. Each point is a feature; nearby features are connected."
+                "these edges are what defined the Data Groups. Each point is a feature; nearby features are connected."
                 + b.drawn_edges_text())
     return (f"Derived network for display ({n.get('n_nodes', 0):,} features, {n.get('n_edges', 0):,} edges): the "
             f"{b.manifest.get('grouping_method')} method does not produce edges, so each feature is linked to its "
-            f"{n.get('k', 5)} most correlated grouped features. Each group is drawn as its own cluster; related "
-            "groups (more edges between them) sit closer together. Groups were formed by the clustering itself"
+            f"{n.get('k', 5)} most correlated grouped features. Each Data Group is drawn as its own cluster; "
+            "related Data Groups (more edges between them) sit closer together. Data Groups were formed by the "
+            "clustering itself"
             + (" (see 'Clustering tree')" if b.native else "") + ", not by these edges." + b.drawn_edges_text())
 
 
@@ -80,34 +74,27 @@ def layout(b, params):
         views.append({"label": native["label"], "value": "native"})
     elif native.get("kind") == "hdbscan_tree":
         views.append({"label": "Clustering tree (HDBSCAN condensed tree)", "value": "native"})
-    group = params.get("group")
     hl_values = [v for v in (params.get("highlight") or "").split("|") if v]
-    return html.Div([
-        ui.page_header("Data-Driven Groupings",
-                       "Every grouped feature and how it relates to the others. Highlight knowledge-driven terms or "
-                       "features to see where they fall, then click a feature to open its group: abundance profile, "
-                       "annotations, and members (including unannotated ones)."),
+    viz = [
         html.Div([
             ui.labeled("View", ui.dropdown("gr-view", views, "network", style={"minWidth": "280px"})),
-            # arriving with a group (from another tab or link): color just that group, ready to add others
-            ui.labeled("Color", ui.dropdown("gr-color", _color_options(b),
-                                            "chosen" if group in b.groups.index else "group",
-                                            style={"minWidth": "240px"}, persistence=f"group:{group}")),
-            html.Div(ui.labeled("Groups to color", ui.dropdown(
-                "gr-color-groups", _group_options(b, False, [group] if group in b.groups.index else []),
-                [group] if group in b.groups.index else [], multi=True, clearable=True, searchable=True,
-                placeholder="pick one or more groups…", style={"minWidth": "300px"},
-                persistence=f"group:{group}")),
-                id="gr-color-groups-wrap", style={} if group in b.groups.index else {"display": "none"}),
+            ui.labeled("Color", ui.dropdown("gr-color", _color_options(b), "group", style={"minWidth": "240px"})),
+            html.Div(ui.labeled("Data Groups to color", ui.dropdown(
+                "gr-color-groups", _group_options(b, False, []), [], multi=True, clearable=True, searchable=True,
+                placeholder="pick one or more Data Groups…", style={"minWidth": "300px"})),
+                id="gr-color-groups-wrap", style={"display": "none"}),
             html.Div([
                 dbc.Switch(id="gr-edges", label="Show edges", className="mb-1 small",
                            value=b.network_kind == "real" or len(b.drawn_edges) <= 5000),
-                ui.spanning_switch("gr-spanning", b, "Only groups spanning data types"),
+                ui.spanning_switch("gr-spanning", b, "Only Data Groups spanning data types"),
             ]),
-            ui.labeled("Highlight terms or features (several allowed)",
-                       ui.dropdown("gr-highlight", b.with_current(b.default_options(["term", "feature"]), hl_values),
+            # the value never depends on the URL's Data Group, so the session's remembered value is restored (the
+            # dropdown keeps only values among its options, here the default list); the opened Data Group is added
+            # by a callback (``highlight``)
+            ui.labeled("Highlight Data Groups, Knowledge Groups, or features (several allowed)",
+                       ui.dropdown("gr-highlight", _hl_options(b, b.default_options(HL_KINDS), hl_values),
                                    hl_values, multi=True, clearable=True, searchable=True,
-                                   placeholder="type a pathway, KO, EC, compound class, feature ID…",
+                                   placeholder="type a Data Group, pathway, KO, EC, compound class, feature ID…",
                                    style={"minWidth": "480px"})),
         ], className="controls"),
         ui.card("Feature network", [html.Div(ui.graph("gr-net", 640), id="gr-net-wrap"),
@@ -116,12 +103,33 @@ def layout(b, params):
         html.Div(id="gr-highlight-summary"),
         dbc.Row([
             dbc.Col(html.Div(id="gr-summary"), lg=7),
-            dbc.Col(ui.card("Group sizes", ui.graph("gr-sizes", 260),
-                            "Number of features in each data-driven group."), lg=5),
+            dbc.Col(ui.card("Data Group sizes", ui.graph("gr-sizes", 260),
+                            "Number of features in each Data Group."), lg=5),
         ]),
         html.Div(id="gr-detail"),
-        dcc.Store(id="gr-init", data=group),
+    ]
+    leaderboard = [
+        html.Div(ui.spanning_switch("gr-lb-spanning", b, "Only Data Groups spanning data types"), className="controls"),
+        html.Div(id="gr-leaderboard"),
+    ]
+    return html.Div([
+        ui.page_header("Data Groups",
+                       "Groups Visualization: every grouped feature and how it relates to the others. Highlight Data "
+                       "Groups, Knowledge Groups, or features to see where they fall, then click a feature or a row "
+                       "to open its Data Group: abundance profile, annotations, and members (including unannotated "
+                       "ones). An opened Data Group joins the highlights; remove it there to turn it off. Enrichment "
+                       "Leaderboard: the Knowledge Groups whose grouped features are concentrated in one Data Group. "
+                       "Whether a Knowledge Group's features move together is a different test, the coherence test, "
+                       "on the Knowledge Groups tab."),
+        ui.subtabs("gr-subtabs", [("viz", "Groups Visualization", viz),
+                                  ("enrichment", "Enrichment Leaderboard", leaderboard)],
+                   ui.subtab_for(params, SUBTABS, {"group": "viz"}, otherwise="viz")),
     ])
+
+
+HL_KINDS = ["group", "term", "feature"]
+SUBTABS = ("viz", "enrichment")
+OPEN = "open"    # highlight value kind of the opened Data Group (``open:<id>``): replaced when another is opened
 
 
 def _highlight_sets(b, values):
@@ -132,9 +140,36 @@ def _highlight_sets(b, values):
         if kind == "term":
             ids = set(b.term_members(key).index)
             out.append((b.term_label(key, 40), ids))
+        elif kind in ("group", OPEN) and key in b.groups.index:
+            out.append((key, set(b.features.index[b.features["group"] == key])))
         elif kind == "feature":
             out.append((key, {key}))
     return out
+
+
+def _hl_options(b, opts, current):
+    """Highlight options with the selected values among them (readable labels). The opened Data Group
+    (``open:<id>``) is labelled like any Data Group, and its ``group:<id>`` option is left out so it cannot be
+    picked twice."""
+    current = list(current or [])
+    opened = {v.split(":", 1)[1] for v in current if v.startswith(f"{OPEN}:")}
+    labels = [{"label": b.option_label(f"group:{v.split(':', 1)[1]}"), "value": v}
+              for v in current if v.startswith(f"{OPEN}:")]
+    rest = [o for o in opts if not (o["value"].startswith("group:") and o["value"].split(":", 1)[1] in opened)]
+    return labels + b.with_current(rest, [v for v in current if not v.startswith(f"{OPEN}:")])
+
+
+def opened_highlights(b, current, group):
+    """The highlight values once ``group`` is opened (from the URL): ``open:<group>`` replaces the previously
+    opened Data Group, unless the user already highlights ``group``; every other highlight stays. None when
+    nothing changes (no valid group, or it is already highlighted)."""
+    current = list(current or [])
+    if group not in b.groups.index or f"{OPEN}:{group}" in current:
+        return None
+    values = [v for v in current if not v.startswith(f"{OPEN}:")]
+    if f"group:{group}" not in values:
+        values.append(f"{OPEN}:{group}")
+    return values if values != current else None
 
 
 MAX_DISTINCT = 64  # 8 hues x 8 marker symbols
@@ -142,13 +177,93 @@ MAX_DISTINCT = 64  # 8 hues x 8 marker symbols
 
 def _color_options(b):
     n = int((~b.groups["is_noise"]).sum())
-    opts = [{"label": f"Group (largest {N_COLORED_GROUPS} in color)", "value": "group"}]
+    opts = [{"label": f"Data Group (largest {N_COLORED_GROUPS} in color)", "value": "group"}]
     if n <= MAX_DISTINCT:
-        opts.append({"label": f"Every group ({n} colors × symbols)", "value": "every"})
-    opts += [{"label": "Chosen groups…", "value": "chosen"},
+        opts.append({"label": f"Every Data Group ({n} colors × symbols)", "value": "every"})
+    opts += [{"label": "Chosen Data Groups…", "value": "chosen"},
              {"label": "Data type", "value": "dtype"},
              {"label": "Annotated vs not", "value": "annotation"}]
     return opts
+
+
+def enriched_here(b, held: pd.DataFrame, group: str, fdr: float) -> np.ndarray:
+    """For the Knowledge Groups of ``b.term_groups_in(group)``: True where the enrichment test finds the
+    Knowledge Group's grouped features concentrated in ``group`` (its best Data Group, enrichment padj < ``fdr``)."""
+    if "enrichment_padj" not in b.terms or held.empty:
+        return np.zeros(len(held), dtype=bool)
+    t = b.terms.reindex(held["entity_id"])
+    return ((t["enrichment_group"] == group) & (t["enrichment_padj"] < fdr)).to_numpy()
+
+
+def _enriched_note(b, held: pd.DataFrame, group: str, fdr: float):
+    """Names the Knowledge Groups the enrichment test places in ``group``, every annotation type."""
+    hits = held[held["enriched"]]
+    head = html.B("Enrichment test: ")
+    if hits.empty:
+        return ui.note([head, f"No Knowledge Group of any annotation type is enriched in {group} at FDR < {fdr}. "
+                              "Few or none is usual: a pathway's features usually spread over several Data Groups."])
+    links = []
+    for eid in hits["entity_id"].head(MAX_ENRICHED_LISTED):
+        links += [html.A(b.term_label(eid, 60), href=ui.href("/terms", term=eid)), "; "]
+    more = len(hits) - MAX_ENRICHED_LISTED
+    links[-1] = f" and {more} more (see the table)." if more > 0 else "."
+    return ui.note([head, f"{len(hits)} Knowledge Group{'s' if len(hits) != 1 else ''} enriched in {group} at "
+                          f"FDR < {fdr}: "] + links +
+                   [" Coloured in the chart when of the chosen annotation type. These describe some of the members, "
+                    "not the Data Group."])
+
+
+def enrichment_board(b, fdr: float, spanning: bool = False) -> pd.DataFrame:
+    """Enrichment leaderboard: Knowledge Groups whose grouped features are concentrated in one Data Group
+    (``term_tests.enriched_terms``), ranked; ``spanning`` keeps those enriched in a Data Group with features of
+    more than one data type."""
+    t = kt.enriched_terms(b, fdr).reset_index()
+    if spanning:
+        t = t[(t["enrichment_group"].map(b.groups["n_dtypes"]).fillna(0) > 1).to_numpy()]
+    t = t.assign(annotation=t["ann_type"].map(b.ann_label)).reset_index(drop=True)
+    t.insert(0, "rank", range(1, len(t) + 1))
+    return t
+
+
+def _enrichment_leaderboard(b, fdr: float, spanning: bool, theme):
+    """The enrichment leaderboard: its chart (each enriched Knowledge Group's share in its Data Group) and table."""
+    t = enrichment_board(b, fdr, spanning)
+    title = "Enrichment leaderboard: Knowledge Groups concentrated in one Data Group" + \
+        (" (Data Groups spanning data types)" if spanning else "")
+    other = [kt.EITHER, " The coherence test is on the ", html.A("Knowledge Groups", href="/terms?tab=coherence"), " tab."]
+    if t.empty:
+        return ui.card(title, ui.note([
+            f"No Knowledge Group has its grouped features concentrated in one Data Group"
+            f"{' spanning data types' if spanning else ''} at FDR < {fdr}. Few or none is usual: only part of the "
+            "features are in Data Groups, and a pathway's features usually spread over several. "] + other),
+            kt.ENRICHMENT_TEST)
+    en = b.term_enrichment
+    caption = (f"{len(t):,} distinct grouped feature sets ({int(t['enrichment_n_same'].sum()):,} Knowledge Groups) "
+               f"concentrated in one Data Group at FDR < {fdr}, in {t['enrichment_group'].nunique():,} Data "
+               f"Group{'s' if t['enrichment_group'].nunique() != 1 else ''}. Only the Knowledge Group's features "
+               f"that are in Data Groups count (at least {int(en.get('min_grouped', 3))}, one per compound); their "
+               "abundances play no part. Every Data Group is scored by a hypergeometric test stratified by data "
+               "type, and the best is kept. Enrichment p: the share of random sets of grouped features, with the "
+               "same number per data type and the same annotation type, whose best Data Group scores at least as "
+               f"well ({int(en.get('n_random_sets', 1000)):,} drawn, up to "
+               f"{int(en.get('max_random_sets', 100_000)):,}). One BH across all annotation types, over distinct "
+               "grouped feature sets: Knowledge Groups with identical grouped features are one row. Ranked by "
+               "enrichment p, then the share in the Data Group. These Knowledge Groups describe some of the Data "
+               "Group's members, not the Data Group. Chart: each Knowledge Group under its Data Group, the share of "
+               "its grouped features there (k of n); click a bar to open the Data Group. ")
+    cols = [("rank", "#", "int", 64), ("entity_id", "Knowledge Group", None, 150), ("term_name", "name"),
+            ("annotation", "type", None, 170), ("enrichment_group", "Data Group", None, 140),
+            ("enrichment_k", "grouped features there", "int", 120),
+            ("enrichment_n", "grouped features tested", "int", 120),
+            ("enrichment_share", "share there", "pct", 100), ("enrichment_p", "enrichment p", "p", 110),
+            ("enrichment_padj", "enrichment padj", "p", 120),
+            ("enrichment_n_same", "Knowledge Groups with these grouped features", "int", 170)]
+    fig = fg.enrichment_bars(t.assign(label=t["entity_id"].map(lambda e: b.term_label(e, 44))), theme)
+    return ui.card(title, [
+        html.Div([caption] + other, className="small text-secondary mb-1"),
+        ui.graph("gr-enrichment-fig", int(fig.layout.height), figure=fig),
+        ui.grid("gr-enrichment-grid", t, cols, height=min(560, 120 + 42 * len(t)),
+                export_name="knowledge_group_enrichment")], kt.ENRICHMENT_TEST)
 
 
 def _groups_shown(b, spanning: bool):
@@ -175,12 +290,16 @@ def _colored_groups(b, mode="group", chosen=None):
 
 
 def register(app, b):
-    @app.callback(Output("gr-highlight", "options"), Input("gr-highlight", "search_value"),
-                  State("gr-highlight", "value"), State("gr-highlight", "options"))
-    def hl_options(query, current, existing):
-        opts = b.search(query, kinds=["term", "feature"], limit=300) if query else \
-            b.default_options(["term", "feature"])
-        return b.with_current(opts, current)
+    @app.callback(Output("gr-highlight", "value"), Output("gr-highlight", "options"), Input("url", "search"),
+                  Input("gr-highlight", "search_value"), Input("gr-highlight", "value"))
+    def highlight(search, query, current):
+        """The highlight dropdown's options (a search, or the default list) and, when the URL opens a Data Group
+        (a table row, a network point, another tab), its value: the opened Data Group joins the highlights in
+        place of the one opened before, so it can be turned off there like any other highlight. Value and
+        options are set together: the dropdown drops any value missing from its options."""
+        values = opened_highlights(b, current, _selected(search)) if ui.trigger() in (None, "url") else None
+        opts = b.search(query, kinds=HL_KINDS, limit=300) if query else b.default_options(HL_KINDS)
+        return (no_update if values is None else values), _hl_options(b, opts, current if values is None else values)
 
     @app.callback(Output("gr-color-groups", "options"), Input("gr-spanning", "value"),
                   State("gr-color-groups", "value"))
@@ -198,24 +317,21 @@ def register(app, b):
         if view == "native":
             return hide, {}, (b.native or {}).get("note", "")
         return {}, hide, [
-            _network_caption(b), " Scroll to zoom, drag to pan, click a feature to open its group. ",
+            _network_caption(b), " Scroll to zoom, drag to pan, click a feature to open its Data Group. ",
             "Use the sidebar to include noise / unassigned features."]
 
     @app.callback(Output("gr-net", "figure"), Output("gr-highlight-summary", "children"),
-                  Input("url", "search"), Input("gr-highlight", "value"), Input("gr-color", "value"),
-                  Input("gr-color-groups", "value"), Input("gr-edges", "value"), Input("filters", "data"),
-                  Input("theme", "data"))
-    def network(search, hl, color, chosen, show_edges, filters, theme):
+                  Input("gr-highlight", "value"), Input("gr-color", "value"), Input("gr-color-groups", "value"),
+                  Input("gr-edges", "value"), Input("filters", "data"), Input("theme", "data"))
+    def network(hl, color, chosen, show_edges, filters, theme):
         f = b.features.loc[b.network_nodes]
         if not (filters or {}).get("include_noise"):
             f = f[~f["is_noise"].fillna(False).astype(bool)]
-        min_size = (filters or {}).get("min_group_size", 1)
-        f = f[f["group"].map(b.groups["size"]).fillna(0) >= min_size]
         sets = _highlight_sets(b, hl)
         color = color or "group"
         fig = fg.network_figure(f, b.drawn_edges if show_edges else b.drawn_edges.iloc[:0], theme,
                                 color if color in ("dtype", "annotation") else "group",
-                                _colored_groups(b, color, chosen), _selected(search), sets)
+                                _colored_groups(b, color, chosen), sets)
         fig.update_layout(uirevision="network")
         summary = None
         if sets:
@@ -266,21 +382,20 @@ def register(app, b):
 
     # ---- selected group -------------------------------------------------------------------
     @app.callback(Output("gr-summary", "children"), Output("gr-detail", "children"), Input("url", "search"),
-                  Input("gr-spanning", "value"))
-    def detail(search, spanning):
+                  Input("gr-spanning", "value"), State("filters", "data"))
+    def detail(search, spanning, filters):
         g = _selected(search)
         params = {k: v[0] for k, v in parse_qs((search or "").lstrip("?")).items()}
         if not g or g not in b.groups.index:
             shown = _groups_shown(b, bool(spanning))
-            hint = ui.card("No group selected", html.Div([
+            hint = ui.card("No Data Group selected", html.Div([
                 html.P("Click a feature in the network, a leaf of the clustering tree, or a row below. You can also "
-                       "search for a group in the top bar. Sort by a data type's column to find the groups richest "
-                       "in it.", className="small"),
+                       "search for a Data Group in the top bar. Sort by a data type's column to find the Data "
+                       "Groups richest in it.", className="small"),
                 ui.grid("gr-top", shown.reset_index().head(500),
-                        [("group", None, None, 130), ("size", "features", "int", 90)] + b.composition_columns() +
+                        [("group", "Data Group", None, 130), ("size", "features", "int", 90)] + b.composition_columns() +
                         [("n_dtypes", "data types", "int", 100), ("frac_annotated", "annotated", "num", 100),
-                         ("coherence", "coherence", "num", 100),
-                         ("n_enriched_terms", "terms over-represented", "int", 170)],
+                         ("coherence", "coherence", "num", 100)],
                         height=300, export_name="groups"),
             ]))
             return hint, None
@@ -294,15 +409,17 @@ def register(app, b):
                 ui.stat("Annotated", f"{r['frac_annotated']:.0%}" if pd.notna(r["frac_annotated"]) else "–"),
                 ui.stat("Coherence", f"{r['coherence']:.2f}" if pd.notna(r.get("coherence")) else "–",
                         "mean member correlation"),
-                ui.stat("Terms over-represented", int(r.get("n_enriched_terms", 0)), "see the annotations tab"),
             ]),
-            html.Div([html.Span("Strongest design response (fry): ", className="text-secondary"),
+            html.Div([html.Span("Strongest design response (self-contained set test): ", className="text-secondary"),
                       html.Span(f"{r['best_variable']} · {contrast_label(r['best_contrast'])} (padj {ui.fmt_p(r['best_padj'])})"
                                 if isinstance(r.get("best_variable"), str) else "–")], className="small mb-1"),
         ])
-        at_counts = b.enrichment_for_group(g)
-        at_default = (at_counts[at_counts["padj"] < b.fdr]["ann_type"].value_counts().index.tolist() or
-                      at_counts["ann_type"].value_counts().index.tolist() or [b.ann_types[0]["key"] if b.ann_types else None])[0]
+        # default annotation type: that of the first Knowledge Group enriched here, else the one with the most
+        # members in one Knowledge Group
+        held = b.term_groups_in(g)
+        hits = held[enriched_here(b, held, g, (filters or {}).get("fdr", b.fdr))]
+        first = hits if len(hits) else held
+        at_default = first.iloc[0]["ann_type"] if len(first) else (b.ann_types[0]["key"] if b.ann_types else None)
         tabs = dbc.Tabs([
             dbc.Tab(label="Abundance profile", tab_id="profile", children=html.Div([
                 html.Div(ui.profile_controls(b, "gr", params), className="mt-2"),
@@ -312,12 +429,33 @@ def register(app, b):
                 html.Div([ui.labeled("Annotation type", ui.dropdown(
                     "gr-anntype", [{"label": a["label"], "value": a["key"]} for a in b.ann_types], at_default,
                     style={"minWidth": "260px"}))], className="controls mt-2"),
-                dbc.Row([dbc.Col(ui.graph("gr-comp", 440), lg=7), dbc.Col(html.Div(id="gr-enriched"), lg=5)]),
+                html.Div(id="gr-enriched"),
+                # responsive: drawn while its tab is hidden, the chart takes its width when the tab shows
+                ui.graph("gr-comp", 440, responsive=True),
+                html.Div(id="gr-knowledge", className="mt-3"),
             ])),
             dbc.Tab(label="Members", tab_id="members", children=html.Div(id="gr-members", className="mt-2")),
-            dbc.Tab(label="Within-group network", tab_id="within", children=html.Div(id="gr-within", className="mt-2")),
+            dbc.Tab(label="Members' network", tab_id="within", children=html.Div(id="gr-within", className="mt-2")),
         ], active_tab="profile", className="mt-2")
         return summary, ui.card(f"Inside {g}", tabs)
+
+    ui.register_subtabs(app, "gr-subtabs")
+
+    @app.callback(Output("gr-subtabs", "active_tab"), Input("url", "search"), State("url", "pathname"))
+    def subtab(search, pathname):
+        """A Data Group opened from anywhere (a leaderboard bar, a link) shows in Groups Visualization."""
+        return ui.subtab_for(search, SUBTABS, {"group": "viz"}) if pathname == "/groups" else no_update
+
+    @app.callback(Output("gr-leaderboard", "children"), Input("filters", "data"), Input("gr-lb-spanning", "value"),
+                  Input("theme", "data"))
+    def leaderboard_card(filters, spanning, theme):
+        return _enrichment_leaderboard(b, (filters or {}).get("fdr", b.fdr), bool(spanning), theme)
+
+    @app.callback(Output("url", "href", allow_duplicate=True), Input("gr-enrichment-fig", "clickData"),
+                  prevent_initial_call=True)
+    def open_enriched_group(click):
+        cd = (click or {}).get("points", [{}])[0].get("customdata")
+        return ui.href("/groups", group=cd[0]) if isinstance(cd, list) and cd else no_update
 
     @app.callback(Output("gr-profile", "figure"), Output("gr-assoc", "children"),
                   Input("url", "search"), Input("gr-var", "value"), Input("gr-split", "value"), Input("filters", "data"),
@@ -325,55 +463,55 @@ def register(app, b):
     def profile(search, var, split, filters, theme):
         g = _selected(search)
         if not g or g not in b.eig.index or not var:
-            return th.empty_figure(theme, "No eigengene for this group"), None
+            return th.empty_figure(theme, "No eigengene for this Data Group"), None
         fig = fg.profile_strip(b.eig.loc[g], b.samples, var, b.levels(var), theme,
-                               "Group eigengene (display only, SD)", split=split,
+                               "Data Group eigengene (display only, SD)", split=split,
                                split_levels=b.levels(split) if split else None)
         return fig, set_test_table(b, "group", g, (var, split), "gr-assoc-grid", f"{g}_set_tests")
 
-    @app.callback(Output("gr-comp", "figure"), Output("gr-enriched", "children"),
-                  Input("url", "search"), Input("gr-anntype", "value"), Input("filters", "data"), Input("theme", "data"))
+    @app.callback(Output("gr-comp", "figure"), Output("gr-comp", "style"), Output("gr-enriched", "children"),
+                  Output("gr-knowledge", "children"), Input("url", "search"), Input("gr-anntype", "value"),
+                  Input("filters", "data"), Input("theme", "data"))
     def composition(search, at, filters, theme):
         g = _selected(search)
-        fdr = (filters or {}).get("fdr", b.fdr)
         if not g or not at:
-            return th.empty_figure(theme, "Select an annotation type"), None
-        members = b.group_members(g).index
-        sub = b.ann[(b.ann["ann_type"] == at) & b.ann["feature_id"].isin(members)]
-        if sub.empty:
-            return th.empty_figure(theme, f"No {b.ann_label.get(at, at)} annotations in this group"), \
-                ui.note(f"{len(members)} members, none annotated with {b.ann_label.get(at, at)}.")
-        k = sub.groupby("term_id").agg(k=("feature_id", "nunique"), term_name=("term_name", "first")).reset_index()
-        e = b.enrichment_for_group(g, at)[["term_id", "K", "fold", "padj"]]
-        k = k.merge(e, on="term_id", how="left")
-        k["entity_id"] = at + "::" + k["term_id"]
-        k["label"] = k["entity_id"].map(lambda x: b.term_label(x, 48))
-        k = k.sort_values(["k", "padj"], ascending=[False, True]).head(20)
-        fig = fg.composition_bars(k, theme, fdr)
-        allsig = b.enrichment_for_group(g)
-        allsig = allsig[allsig["padj"] < fdr].sort_values("padj").assign(
-            entity_id=lambda d: d["ann_type"] + "::" + d["term_id"],
-            annotation=lambda d: d["ann_type"].map(b.ann_label))
-        here = _members_per_dtype(b, members, allsig[["ann_type", "term_id"]])
-        allsig = allsig.merge(here, on=["ann_type", "term_id"], how="left")
-        here_cols = [(f"k_{d}", f"k {d}", "int", 70) for d in b.dtypes]
-        caption = (f"Terms over-represented among this group's members, all annotation types (stratified "
-                   f"hypergeometric test, FDR < {fdr}). k: members carrying the term (one per compound); k tx, "
-                   "k mx, ...: those member features per data type. These terms describe some of the members; they "
-                   "are not a name for the group, whose other members may do something else. Few or none is "
-                   "usual: a pathway's features rarely sit in one group (Knowledge-to-Data Comparison shows how "
-                   "they co-vary and spread).")
-        if allsig.empty:
-            caption = (f"No term is over-represented in this group at FDR < {fdr}. That is usual and does not mean "
-                       "the group is meaningless: a pathway's features rarely sit in one group (Knowledge-to-Data "
-                       "Comparison shows how they co-vary and spread). The bars show which terms its members "
-                       "carry.")
+            return th.empty_figure(theme, "Select an annotation type"), {"height": "440px"}, None, None
+        fdr = (filters or {}).get("fdr", b.fdr)
+        held = b.term_groups_in(g)
+        held = held.assign(enriched=enriched_here(b, held, g, fdr))
+        label = b.ann_label.get(at, at)
+        of_type = held[held["ann_type"] == at]
+        # the largest by members here, and every enriched one even when smaller
+        top = of_type[(np.arange(len(of_type)) < MAX_TERM_BARS) | of_type["enriched"].to_numpy()]
+        if top.empty:
+            fig = th.empty_figure(theme, f"No {label} Knowledge Group among this Data Group's members")
+        else:
+            fig = fg.composition_bars(top.assign(label=top["entity_id"].map(lambda x: b.term_label(x, 48))), theme)
+        shown = held[(held["k"] >= MIN_TERM_MEMBERS) | held["enriched"]]
+        padj = b.terms["enrichment_padj"] if "enrichment_padj" in b.terms else pd.Series(dtype=float)
+        shown = shown.assign(enriched_here=np.where(shown["enriched"], "yes", ""),
+                             enrichment_padj=shown["entity_id"].map(padj).where(shown["enriched"]))
+        shown = shown.sort_values(["enriched", "k", "share"], ascending=False, kind="mergesort")
+        caption = (f"Every Knowledge Group (all annotation types) with at least {MIN_TERM_MEMBERS} of this Data "
+                   "Group's members, one feature per compound: members here per data type, the Knowledge Group's "
+                   "features in the integrated data, the share of them held here, the other Data Groups holding the "
+                   "rest, and those in no Data Group. Enriched here: the enrichment test finds the Knowledge Group's "
+                   f"grouped features concentrated in this Data Group (enrichment padj < {fdr}, one test per "
+                   "Knowledge Group over every Data Group; all of them are in the enrichment leaderboard, shown on "
+                   "this tab with no Data Group selected); these come first, then the rest by members here. A broad Knowledge Group can lead by count while holding a small share, so "
+                   "sort by share for the other view. These Knowledge Groups describe some of the members, not the "
+                   "Data Group, whose other members may do something else. Whether a Knowledge Group's features "
+                   "move together is a different question (the coherence test, on the Knowledge Groups tab), "
+                   "answered without the Data Groups.")
+        cols = ([("entity_id", "Knowledge Group", None, 130), ("term_name", "name"), ("annotation", "type", None, 150),
+                 ("enriched_here", "enriched here", None, 110), ("enrichment_padj", "enrichment padj", "p", 120),
+                 ("k", "members here", "int", 100)] + [(f"k_{d}", f"here {d}", "int", 80) for d in b.dtypes] +
+                [("K", "Knowledge Group features", "int", 120), ("share", "share here", "pct", 90),
+                 ("elsewhere", "other Data Groups", None, 220), ("ungrouped", "in no Data Group", "int", 110)])
         tbl = html.Div([html.Div(caption, className="small text-secondary mb-1"),
-                        ui.grid("gr-enr-grid", allsig, [("entity_id", None, None, 120), ("term_name", "name"),
-                                                        ("annotation", "type", None, 150), ("k", "k", "int", 60)] +
-                                here_cols + [("fold", "fold", "num", 70), ("padj", "padj", "p", 80)],
-                                height=400, export_name=f"{g}_enrichment")])
-        return fig, tbl
+                        ui.grid("gr-knowledge-grid", shown.drop(columns="enriched"), cols, height=400,
+                                export_name=f"{g}_knowledge_groups")])
+        return fig, {"height": f"{int(fig.layout.height or 440)}px"}, _enriched_note(b, held, g, fdr), tbl
 
     @app.callback(Output("gr-members", "children"), Input("url", "search"))
     def members(search):
@@ -384,13 +522,13 @@ def register(app, b):
         n_un = int((~m["is_annotated"]).sum())
         cols = [("feature_id", None, None, 220), ("dtype", None, None, 70), ("display_name", "name"),
                 ("kME", "kME", "num", 90), ("degree", "degree", "int", 90),
-                ("is_annotated", "annotated", None, 100), ("n_terms", "terms", "int", 80)]
+                ("is_annotated", "annotated", None, 100), ("n_terms", "annotations", "int", 110)]
         if b.has_formulas and "formula" in m.columns:
             cols.insert(3, ("formula", "predicted formula", None, 140))
         return html.Div([
             html.Div(f"{len(m):,} members; {n_un:,} have no annotation of any type. kME = correlation with the "
-                     "group eigengene (how typical the feature is of the group). Degree = network neighbours. "
-                     "A feature's page shows its molecular family or genome neighbourhood.",
+                     "Data Group eigengene (how typical the feature is of the Data Group). Degree = network "
+                     "neighbours. A feature's page shows its molecular family or genome neighbourhood.",
                      className="small text-secondary mb-1"),
             ui.grid("gr-mem-grid", m, cols, height=480, export_name=f"{g}_members"),
         ])
@@ -408,9 +546,10 @@ def register(app, b):
         ids = list(m.index[:MAX_WITHIN])
         idset = set(ids)
         sub = inside[inside["source"].isin(idset) & inside["target"].isin(idset)]
-        caption = (f"Edges of the run's {b.network_name} between members of this group." if b.network_kind == "real"
-                   else "Edges of the derived nearest-neighbour network between members of this group "
-                        "(a display aid; the clustering did not use edges).")
+        caption = (f"Edges of the run's {b.network_name} between members of this Data Group."
+                   if b.network_kind == "real" else
+                   "Edges of the derived nearest-neighbour network between members of this Data Group "
+                   "(a display aid; the clustering did not use edges).")
         if len(m) > MAX_WITHIN:
             caption += f" Showing the {MAX_WITHIN} best-connected members of {len(m):,}."
         if len(sub) > MAX_WITHIN_EDGES:

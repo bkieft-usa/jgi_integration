@@ -16,7 +16,7 @@ The workflow's stages, in order (the same in the notebook and in `jgi-integrate 
 
 *   `latent_factors`: shared latent factors across data types (MOFA+; paired runs).
 
-*   `build_explorer`: every statistical test (design effects, set tests, enrichment of terms in groups) and the interactive explorer's data. The run's configuration and a run record are saved with it.
+*   `build_explorer`: every statistical test (design effects, set tests, the coherence and enrichment tests of Knowledge Groups) and the interactive explorer's data. The run's configuration and a run record are saved with it.
 
 _Note:_ This tutorial assumes you’ve already completed all stages of the workflow and environment setup detailed in _setup.md._
 

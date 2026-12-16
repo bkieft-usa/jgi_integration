@@ -17,10 +17,11 @@ from explorer import theme as th
 
 MAX_ROWS = 1000      # ranked rows sent to the table
 N_OVERLAY = 5        # top candidates drawn with the bait profile
+DEFAULT_PLOT_VAR = "group"   # "Plot by" starts here when the samples have it (the conditions), else the first
 MAX_ADDED = 20       # features the user can add to that plot (ticked in the table), drawn grey
 ADD_HEADER = "add to plot"
 SHOW = [{"label": "unannotated features (no annotation of any type)", "value": "unannotated"},
-        {"label": "features outside the bait (not carrying the term, not in the group)", "value": "not_term"},
+        {"label": "features outside the bait (not in its Knowledge Group or Data Group)", "value": "not_term"},
         {"label": "all features", "value": "all"}]
 
 
@@ -30,22 +31,22 @@ def layout(b, params):
                                       else None)
     current = [{"label": b.option_label(bait), "value": bait}] if bait else []
     return html.Div([
-        ui.page_header("Find Co-varying Features",
-                       "Pick a bait: a knowledge-driven term of any annotation type (pathway, module, reaction, KO, EC, "
-                       "compound class, ...), a data-driven group or a single feature. Every integrated feature, of "
-                       "every data type and whether or not it is grouped, is ranked by how closely its profile across "
-                       "samples follows the bait's (Pearson r with the bait's profile; for a term or group, the "
-                       "eigengene of its members). Unannotated features near the top are candidates for the bait's "
-                       "process. Nothing is tested: for a term or group, the yardstick shows how closely its own "
-                       "members follow it."),
+        ui.page_header("Discover Relationships",
+                       "Pick a bait: a Knowledge Group of any annotation type (pathway, module, reaction, KO, EC, "
+                       "compound class, ...), a Data Group, or a single feature. Every integrated feature, of every "
+                       "data type and whether or not it is grouped, is ranked by how closely its profile across "
+                       "samples follows the bait's (Pearson r with the bait's profile; for a Knowledge Group or Data "
+                       "Group, the eigengene of its members). Unannotated features near the top are candidates for the "
+                       "bait's process. Nothing is tested: for a Knowledge Group or Data Group, the yardstick shows how "
+                       "closely its own members follow it."),
         html.Div([
-            ui.labeled("Annotation type (narrows the term list)", ui.dropdown(
+            ui.labeled("Annotation type (narrows the Knowledge Group list)", ui.dropdown(
                 "dc-type", [{"label": a["label"], "value": a["key"]} for a in b.ann_types], ann_type, clearable=True,
                 placeholder="All types", style={"minWidth": "240px"})),
-            ui.labeled("Bait: a term, group or feature", ui.dropdown(
-                "dc-bait", current, bait, placeholder="Search terms, groups and features…", clearable=True, searchable=True,
-                style={"minWidth": "480px"})),
-            ui.spanning_switch("dc-spanning", b, "Only terms and groups spanning data types"),
+            ui.labeled("Bait: a Knowledge Group, Data Group, or feature", ui.dropdown(
+                "dc-bait", current, bait, placeholder="Search Knowledge Groups, Data Groups, and features…",
+                clearable=True, searchable=True, style={"minWidth": "480px"})),
+            ui.spanning_switch("dc-spanning", b, "Only Knowledge Groups and Data Groups spanning data types"),
         ], className="controls"),
         html.Div([
             ui.labeled("Show", ui.dropdown("dc-show", SHOW, params.get("show", "unannotated"),
@@ -70,8 +71,8 @@ def _plot_options(b):
 
 
 def _default_var(b):
-    opts = _plot_options(b)
-    return opts[0]["value"] if opts else None
+    vals = [o["value"] for o in _plot_options(b)]
+    return DEFAULT_PLOT_VAR if DEFAULT_PLOT_VAR in vals else (vals[0] if vals else None)
 
 
 def _yardstick(bait, yard, absolute) -> list:
@@ -94,7 +95,7 @@ def _yardstick(bait, yard, absolute) -> list:
 def _notes(b, bait, yard) -> list:
     notes = []
     if bait.kind in ("term", "group"):
-        what = bait.kind
+        what = ui.KIND_LABEL[bait.kind]
         n_all = len(b.bait_members(bait.kind, bait.key))
         if n_all > len(bait.members):
             notes.append(ui.note(f"{n_all - len(bait.members):,} of the {what}'s {n_all:,} features are not in the "
@@ -160,16 +161,16 @@ def _table(b, bait, cand: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def _context_columns(b, table) -> list:
-    """Grid columns of the context (only those with content in this run)."""
-    cols = []
+def _context_columns(b, table) -> tuple[list, list]:
+    """Grid columns of the context (only those with content in this run): the links to the bait and the
+    button that opens the view, shown first (right after "add to plot"), and the rest, shown last."""
+    front, rest = [], []
     if b.has_formulas and "formula" in table:
-        cols.append(("formula", "predicted formula", None, 130))
+        rest.append(("formula", "predicted formula", None, 130))
     if b.has_molecular_context or b.has_genomic_context:
-        cols += [("bait_links", "context links to bait", "int", 150),
-                 ("annotated_context", "annotated context neighbours", None, 230),
-                 ("context", "context", None, 115)]
-    return cols
+        front = [("bait_links", "context links to bait", "int", 150), ("context", "context", None, 115)]
+        rest.append(("annotated_context", "annotated context neighbours", None, 230))
+    return front, rest
 
 
 def register(app, b):
@@ -197,12 +198,13 @@ def register(app, b):
                 return no_update, no_update, no_update
             opts = type_options(at, spanning)
             keep = current if current and current.startswith(f"term:{at}::") else None
-            which = "terms spanning data types" if spanning else "terms"
+            which = "Knowledge Groups spanning data types" if spanning else "Knowledge Groups"
             return b.with_current(opts, keep), keep, \
                 f"Scroll or type to filter {len(opts):,} {b.ann_label.get(at, at)} {which}…"
         opts = b.search(query, kinds=["term", "group", "feature"], limit=300, spanning=spanning) if query else \
             b.default_options(["term", "group", "feature"], spanning=spanning)
-        return b.with_current(opts, current), no_update, "Search terms of every type, groups or features…"
+        return b.with_current(opts, current), no_update, \
+            "Search Knowledge Groups of every type, Data Groups, or features…"
 
     @app.callback(Output("url", "search", allow_duplicate=True),
                   Input("dc-type", "value"), Input("dc-bait", "value"), Input("dc-show", "value"),
@@ -216,29 +218,32 @@ def register(app, b):
                        dtype=dtype if dtype != "all" else None, abs="1" if absolute else None,
                        var=var if var != _default_var(b) else None)
 
-    @app.callback(Output("dc-profiles", "figure"), Input("dc-bait", "value"), Input("dc-show", "value"),
-                  Input("dc-dtype", "value"), Input("dc-abs", "value"), Input("dc-var", "value"),
-                  Input({"type": "nav-grid", "id": "dc-grid"}, "selectedRows"), Input("theme", "data"))
+    @app.callback(Output("dc-profiles", "figure"), Output("dc-profiles", "style"), Input("dc-bait", "value"),
+                  Input("dc-show", "value"), Input("dc-dtype", "value"), Input("dc-abs", "value"),
+                  Input("dc-var", "value"), Input({"type": "nav-grid", "id": "dc-grid"}, "selectedRows"),
+                  Input("theme", "data"))
     def profiles(value, show, dtype, absolute, var, selected, theme):
-        """The bait's profile, its top candidates and the rows ticked "add to plot" in the table (grey)."""
+        """The bait's profile, its top candidates and the rows ticked "add to plot" in the table (grey); the
+        graph is as tall as the figure, which grows with its tick labels and legend."""
         if not value or value == "__more__":
-            return no_update
+            return no_update, no_update
         bait, ranking, _ = b.bait_ranking(value, bool(absolute))
         if bait is None:
-            return no_update
+            return no_update, no_update
         ids = list(_candidates(b, bait, ranking, show, dtype)["feature_id"].head(N_OVERLAY))
         picked = [r.get("feature_id") for r in (selected or []) if isinstance(r, dict)]
         added = [f for f in dict.fromkeys(picked) if f in b.z.index and f not in ids][:MAX_ADDED]
-        label = "bait: " + (f"{bait.kind} eigengene" if bait.kind != "feature" else bait.key)
+        label = "bait: " + (f"{ui.KIND_LABEL[bait.kind]} eigengene" if bait.kind != "feature" else bait.key)
         prof = pd.concat([pd.DataFrame([bait.profile], index=[label], columns=b.z.columns),
                           b.z.loc[ids + added].set_axis([b.feature_label(f)[:60] for f in ids + added])])
-        return fg.bait_profiles(prof, b.samples, var, b.levels(var) if var else [], theme, added=added)
+        fig = fg.bait_profiles(prof, b.samples, var, b.levels(var) if var else [], theme, added=added)
+        return fig, {"height": f"{fig.layout.height}px"}
 
     @app.callback(Output("dc-body", "children"), Input("dc-bait", "value"), Input("dc-show", "value"),
                   Input("dc-dtype", "value"), Input("dc-abs", "value"), Input("theme", "data"))
     def body(value, show, dtype, absolute, theme):
         if not value or value == "__more__":
-            return ui.note("Search for a term, a group or a feature above.")
+            return ui.note("Search for a Knowledge Group, a Data Group, or a feature above.")
         bait, ranking, yard = b.bait_ranking(value, bool(absolute))
         if bait is None:
             return ui.note("None of this bait's features is in the integrated data (they were filtered as "
@@ -253,8 +258,8 @@ def register(app, b):
                              if np.isfinite(bar) else f"of {len(ranking):,} integrated features"))
         label = b.option_label(value)
         head = html.Div([html.H6(label), html.Div(
-            ["Open the ", {"term": html.A("term", href=ui.href("/terms", term=bait.key)),
-                           "group": html.A("group", href=ui.href("/groups", group=bait.key)),
+            ["Open the ", {"term": html.A("Knowledge Group", href=ui.href("/terms", term=bait.key)),
+                           "group": html.A("Data Group", href=ui.href("/groups", group=bait.key)),
                            "feature": html.A("feature", href=ui.href("/feature", id=bait.key))}[bait.kind],
              " page."], className="small text-secondary")],
             className="mb-2")
@@ -262,23 +267,23 @@ def register(app, b):
             return html.Div([head, ui.stat_row(tiles), *_notes(b, bait, yard),
                              ui.note("No feature matches these filters.")])
         table = _table(b, bait, cand)
-        cols = [("feature_id", None, None, 220), ("dtype", None, None, 60), ("display_name", "name"),
+        ctx_front, ctx_rest = _context_columns(b, table)
+        cols = ctx_front + [("feature_id", None, None, 220), ("dtype", None, None, 60), ("display_name", "name"),
                 ("r", "r", "num", 70), ("rank", "rank", "int", 70), ("percentile", "percentile", "num", 100),
-                ("group", None, None, 120), ("n_terms", "annotations", "int", 110)]
+                ("group", "Data Group", None, 120), ("n_terms", "annotations", "int", 110)]
         if show == "all" and bait.kind != "feature":
-            cols.append(("member", f"{bait.kind} member", None, 110))
+            cols.append(("member", f"{ui.KIND_LABEL[bait.kind]} member", None, 180))
         if show != "unannotated":
             cols.append(("annotations", "its annotations (first three)"))
         if "adduct_of" in table and (table["adduct_of"].fillna("") != "").any():
             cols.append(("adduct_of", "likely adduct/isotope of", None, 190))
-        ctx_cols = _context_columns(b, table)
-        cols += ctx_cols
+        cols += ctx_rest
         explain = (f"r: Pearson correlation with the bait's profile across "
                    f"{'samples' if b.z.shape[1] > 1 else 'columns'} (integrated z-scores). Rank and percentile are "
                    "among all integrated features. " +
                    ("Context links: bait features that are molecular-network neighbours (spectral similarity) or "
                     f"genome neighbours (within {b.genomic_window} genes) of the candidate; click 'view network' / "
-                    "'view locus' to see its surroundings. " if any(c[0] == "context" for c in ctx_cols) else "") +
+                    "'view locus' to see its surroundings. " if ctx_front else "") +
                    (f"Showing the top {MAX_ROWS:,}." if len(cand) > MAX_ROWS else ""))
         n_overlay = min(len(cand), N_OVERLAY)
         return html.Div([
@@ -289,7 +294,7 @@ def register(app, b):
                                           export_name=f"covarying_{bait.key.replace('::', '_')}",
                                           select_header=ADD_HEADER)]), lg=7),
                 dbc.Col(ui.card(f"The bait's profile and the top {n_overlay} candidates",
-                                ui.graph("dc-profiles", 420),
+                                ui.graph("dc-profiles", 460),
                                 subtitle=f"Tick “{ADD_HEADER}” in the table to draw more features, in grey "
                                          f"(up to {MAX_ADDED}; the top {n_overlay} are already drawn)."), lg=5),
             ]),

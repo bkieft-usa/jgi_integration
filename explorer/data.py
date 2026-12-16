@@ -20,7 +20,10 @@ SUPPORTED_SCHEMA = 9
 JOINT = "joint"
 # the one set test per kind of set (tools.explorer_bundle.build.SET_TEST)
 SET_TEST_OF = {"group": "fry", "term": "camera"}
-SET_TESTS = {"fry": "fry (self-contained, directional)", "camera": "camera (competitive)"}
+RHO_HIGH = 0.95       # a within-block correlation this high gets a warning (repeated samples are near copies)
+MIN_DF_PRIOR = 1.0    # a prior df below this gets a warning (almost no variance information shared)
+# what each set test is called in the explorer (the bundle stores limma's names, fry and camera)
+SET_TEST_LABEL = {"fry": "set test (self-contained)", "camera": "set test (competitive)"}
 ID_COLUMNS = {"sample_id", "unique_group"}
 
 
@@ -62,6 +65,21 @@ def contrast_label(contrast: str) -> str:
     return contrast
 
 
+def _group_list(groups, counts, top: int = 3) -> str:
+    """'g1 (4), g2 (2), +3 more': Data Groups with their counts, the first ``top`` named."""
+    items = [f"{g} ({int(k)})" for g, k in zip(groups, counts)]
+    return ", ".join(items[:top]) + (f", +{len(items) - top} more" if len(items) > top else "")
+
+
+def and_list(items) -> str:
+    """``a``, ``a and b``, ``a, b, and c``: a list of items for display (serial comma from three items).
+    Empty items are left out."""
+    items = [str(i) for i in items if i != "" and i is not None]
+    if len(items) < 3:
+        return " and ".join(items)
+    return ", ".join(items[:-1]) + ", and " + items[-1]
+
+
 def reverse_label(label: str) -> str:
     """``"a vs b | f=x"`` -> ``"b vs a | f=x"``."""
     head, sep, cond = label.partition(" | ")
@@ -91,7 +109,7 @@ class Bundle:
         self.groups = _read(d, "groups", "group")
         self.eig = _read(d, "group_eigengenes", "group")
         self.term_eig = _read(d, "term_eigengenes", "entity_id")
-        self.enrich = _read(d, "enrichment")
+        self.term_groups = _read(d, "term_groups")
         self.feature_edges = _read(d, "feature_edges")
         native_path = os.path.join(d, "native_structure.json")
         self.native = json.load(open(native_path)) if os.path.exists(native_path) else None
@@ -112,6 +130,7 @@ class Bundle:
         self.models: Dict[str, Dict] = self.manifest.get("models", {})
         self.set_info: Dict = self.manifest.get("set_tests", {})
         self.term_covariation: Dict = self.manifest.get("term_covariation", {})
+        self.term_enrichment: Dict = self.manifest.get("term_enrichment", {})
         self.plot_variables: List[str] = self._plot_variables()
         present = set(self.features["dtype"].dropna())
         self.dtypes: List[str] = [d for d in DTYPE_ORDER if d in present] + sorted(present - set(DTYPE_ORDER))
@@ -122,6 +141,12 @@ class Bundle:
             table["composition"] = self.composition(table)
         self.fdr = float(self.manifest.get("config", {}).get("fdr", 0.05))
         self._ann_by_feature = self.ann.groupby("feature_id") if not self.ann.empty else None
+        # the data types whose features carry each annotation type, in data-type order
+        pairs = self.ann[["ann_type", "feature_id"]].drop_duplicates() if not self.ann.empty else self.ann
+        seen = pairs.assign(dtype=pairs["feature_id"].astype(str).str.split("_").str[0]) \
+            .groupby("ann_type")["dtype"].unique() if len(pairs) else pd.Series(dtype=object)
+        self.ann_type_dtypes: Dict[str, List[str]] = {
+            a["key"]: [d for d in self.dtypes if d in set(seen.get(a["key"], []))] for a in self.ann_types}
         self._members = self.features.dropna(subset=["group"]).groupby("group").groups
         self._search = self._build_search_index()
         net_info = self.manifest.get("network", {})
@@ -141,8 +166,6 @@ class Bundle:
         self.factor_scores = _read(d, "factors", "sample_id")
         self.factor_weights = _read(d, "factor_weights")
         self.factor_design = _read(d, "factor_design")
-        self.factor_sets = _read(d, "factor_sets")         # camera of terms on the weights
-        self.factor_groups = _read(d, "factor_groups")     # data-driven groups, descriptive
         self._weights_by_feature = self.factor_weights.groupby("feature_id") if len(self.factor_weights) else None
         # context, display only: molecular families (mx) and genome neighbourhoods (tx/px)
         self.context_edges = _read(d, "context_edges")
@@ -213,8 +236,8 @@ class Bundle:
         g = self.groups      # groups are found by ID only: they are never named after a term
         parts.append(pd.DataFrame({"value": "group:" + g.index, "kind": "group",
                                    "spans": (g["n_dtypes"] > 1).to_numpy(),
-                                   "label": [f"Group · {gid} ({c})" for gid, c in zip(g.index, g["composition"])],
-                                   "hay": [f"Group · {gid}" for gid in g.index]}))
+                                   "label": [f"Data Group · {gid} ({c})" for gid, c in zip(g.index, g["composition"])],
+                                   "hay": [f"Data Group · {gid}" for gid in g.index]}))
         idx = pd.concat(parts, ignore_index=True)
         idx["hay"] = idx["hay"].str.lower()     # searched without the per-data-type counts
         idx["rank"] = idx["kind"].map({"group": 0, "term": 1, "feature": 2})
@@ -282,8 +305,8 @@ class Bundle:
         if kind == "term" or (kind is None and "::" in key):
             return f"{self.ann_label.get(key.split('::', 1)[0], '')} · {self.term_label(key, 110)}".strip(" ·")
         if kind == "group" or (kind is None and key in self.groups.index):
-            return f"Group · {key} ({self.groups.at[key, 'composition']})" if key in self.groups.index \
-                else f"Group · {key}"
+            return f"Data Group · {key} ({self.groups.at[key, 'composition']})" if key in self.groups.index \
+                else f"Data Group · {key}"
         return self.feature_label(key)
 
     def drawn_edges_text(self) -> str:
@@ -292,8 +315,8 @@ class Bundle:
         if shown >= n:
             return ""
         return (f" To keep the plot responsive it draws {shown:,} of the {n:,} edges: every feature's strongest edges "
-                "first (its strongest, then its second strongest, ...). Positions, groups, degree and neighbours use "
-                "all edges.")
+                "first (its strongest, then its second strongest, ...). Positions, Data Groups, degree, and neighbours "
+                "use all edges.")
 
     def composition(self, table: pd.DataFrame) -> pd.Series:
         """Features per data type of each row of a group or term table, e.g. '291 tx · 109 mx' (data types
@@ -331,13 +354,36 @@ class Bundle:
         ids = self.ann.loc[(self.ann["ann_type"] == at) & (self.ann["term_id"] == tid), "feature_id"].unique()
         return self.features.reindex(ids).dropna(how="all").rename_axis("feature_id")
 
-    def enrichment_for_group(self, group: str, ann_type: Optional[str] = None) -> pd.DataFrame:
-        e = self.enrich[self.enrich["group"] == group]
-        return e[e["ann_type"] == ann_type] if ann_type else e
+    def term_groups_in(self, group: str) -> pd.DataFrame:
+        """The Knowledge Groups with features in Data Group ``group`` (counts, no test; one feature per
+        compound): ``entity_id, term_name, ann_type, annotation, k, k_<dtype>..., K, share`` (k / K, the share
+        of the Knowledge Group's features held here), ``elsewhere`` (the other Data Groups holding its
+        features, largest first) and ``ungrouped`` (its features in no Data Group), most features first."""
+        tg = self.term_groups
+        here = tg[tg["group"] == group]
+        if here.empty:
+            return here.assign(entity_id=[], term_name=[], annotation=[], share=[], elsewhere=[], ungrouped=[])
+        keys = ["ann_type", "term_id"]
+        rows = tg.merge(here[keys], on=keys)
+        other = rows[rows["group"] != group].sort_values("k", ascending=False)
+        text = other.groupby(keys).apply(lambda r: _group_list(r["group"], r["k"]), include_groups=False)
+        out = here.copy()
+        idx = pd.MultiIndex.from_frame(out[keys])
+        out["elsewhere"] = text.reindex(idx).fillna("").to_numpy()
+        out["ungrouped"] = (out["K"] - rows.groupby(keys)["k"].sum().reindex(idx).to_numpy()).astype(int)
+        out["share"] = out["k"] / out["K"]
+        out["entity_id"] = out["ann_type"] + "::" + out["term_id"].astype(str)
+        out["term_name"] = out["entity_id"].map(self.terms["term_name"]).fillna("")
+        out["annotation"] = out["ann_type"].map(self.ann_label)
+        return out.sort_values(["k", "share"], ascending=False).reset_index(drop=True)
 
-    def enrichment_for_term(self, entity_id: str) -> pd.DataFrame:
+    def term_groups_of(self, entity_id: str) -> pd.DataFrame:
+        """The Data Groups holding Knowledge Group ``entity_id``'s features (``group, k, k_<dtype>..., K,
+        share``; one feature per compound), most features first."""
         at, tid = entity_id.split("::", 1)
-        return self.enrich[(self.enrich["ann_type"] == at) & (self.enrich["term_id"] == tid)]
+        tg = self.term_groups
+        out = tg[(tg["ann_type"] == at) & (tg["term_id"].astype(str) == tid)]
+        return out.assign(share=out["k"] / out["K"]).sort_values("k", ascending=False).reset_index(drop=True)
 
     # ---- design ------------------------------------------------------------------------------
     def variable_label(self, variable: str) -> str:
@@ -387,8 +433,7 @@ class Bundle:
         return out
 
     def comparison_notes(self, variable: str, label: str, sign: int = 1, entity: str = "feature") -> List[str]:
-        """Plain-language notes for one comparison: what the effect is, and how it is replicated when
-        it compares repeated-measures units (e.g. cultures) rather than samples."""
+        """Plain-language note for one comparison: what the effect is."""
         c = self.comparison(variable, label)
         if not c:
             return []
@@ -409,18 +454,6 @@ class Bundle:
             notes.append(f"Effect = {a} minus {b}{' at ' + cond if sep else ''} ({scale}). Positive: higher in {a}.")
         elif m:
             notes.append(f"Effect = {m}.")
-        same: Dict[tuple, List[str]] = {}            # one note for the data types with the same units
-        for ds, rep in (c.get("between_units") or {}).items():
-            units = rep.get("units")
-            if units:
-                units = units[::-1] if sign < 0 else units
-                side = f"{units[0]} vs {units[1]} units"
-            else:
-                side = f"{rep['n_units']} units in all"
-            same.setdefault((rep["block"], side), []).append(ds)
-        for (block, side), dss in same.items():
-            notes.append(f"{' and '.join(dss)}: this effect is replicated by {block} units ({side}), not by samples: "
-                         "repeated samples of one unit are not independent replicates.")
         return notes
 
     def is_pairwise(self, variable: str, label: str) -> bool:
@@ -443,17 +476,40 @@ class Bundle:
         adj = self.adjusted_for(variable)
         return f"{base}: {label}" + (f" (adjusted for {', '.join(adj)})" if adj else "")
 
-    def model_lines(self) -> List[str]:
-        """One line per data type: method, formula, samples, block and its correlation, prior df."""
-        formula = self.design.get("formula", "")
-        lines = []
+    def model_warnings(self) -> List[str]:
+        """Problems with a data type's model fit, one warning each (none when the fit looks sound):
+
+        * within-block correlation not estimated, not positive (samples of one unit are no more alike than
+          samples of different units: is the block right?), or at least ``RHO_HIGH`` (repeated samples of a
+          unit are near copies, so comparisons between units rest on the number of units);
+        * prior df below ``MIN_DF_PRIOR`` (the features' variances differ so much that almost nothing is
+          borrowed between them) or infinite (they vary less than chance allows, so every feature gets the
+          trend's variance: often a sign of imputation or scaling that made features alike)."""
+        out = []
         for ds, m in self.models.items():
-            block = (f"block {m['block']} ({m.get('n_blocks')} units, within-block correlation "
-                     f"{m['block_correlation']:.2f})") if m.get("block") else "no repeated-measures block"
-            prior = f", prior df {m['df_prior']:.1f}" if m.get("df_prior") is not None else ""
-            lines.append(f"{ds}: {m.get('method')} · {formula.split('  (')[0]} · {m.get('n_samples')} samples, "
-                         f"{m.get('n_features'):,} features · {block}{prior}")
-        return lines
+            label = ds
+            if m.get("block"):
+                rho = m.get("block_correlation")
+                where = f"{label}: the within-block correlation (block {m['block']}, {m.get('n_blocks')} units)"
+                if rho is None or not np.isfinite(rho):
+                    out.append(f"{where} could not be estimated; samples were treated as independent.")
+                elif rho <= 0:
+                    out.append(f"{where} is {rho:.2f}: repeated samples of one unit are no more alike than samples of "
+                               "different units. Check that the block names the unit that was sampled repeatedly.")
+                elif rho >= RHO_HIGH:
+                    out.append(f"{where} is {rho:.2f}: repeated samples of one unit are near copies, so comparisons "
+                               f"between units rest on the {m.get('n_blocks')} units alone.")
+            if m.get("df_prior_infinite"):
+                out.append(f"{label}: the prior df is infinite. The features' variances vary less than chance alone "
+                           "would make them, so every feature was given the variance of the abundance trend. This "
+                           "often follows imputation, scaling, or filtering that made the features alike: check the "
+                           "data processing.")
+            elif m.get("df_prior") is not None and m["df_prior"] < MIN_DF_PRIOR:
+                out.append(f"{label}: the prior df is {m['df_prior']:.2f}. The features' variances differ so much that "
+                           "almost nothing is borrowed between them, so the tests rest on each feature's own "
+                           "variance and have little power with few samples. Outlying samples or a mix of very "
+                           "different features can cause this.")
+        return out
 
     def set_dtypes(self) -> List[str]:
         """Data types of the set tests: ``joint`` first when the joint test was run."""
@@ -528,7 +584,7 @@ class Bundle:
 
     def factor_summary(self) -> pd.DataFrame:
         """One row per factor: class, stability, variance explained per data type and in total, design
-        R2, strongest design association and the number of terms that load on it significantly."""
+        R2 and strongest design association."""
         rows = []
         dtypes = self.latent.get("dtypes", [])
         for f in self.latent.get("factors", []) if self.factors_available else []:
@@ -538,8 +594,7 @@ class Bundle:
             rows.append({"factor": f["factor"], "factor_class": f.get("factor_class"), "stability": f.get("stability"),
                          **{f"r2_{ds}": r2.get(ds) for ds in dtypes},
                          "r2_total": float(np.nansum([r2.get(ds, np.nan) for ds in dtypes])) if dtypes else None,
-                         "design_r2": f.get("design_r2"), "best_association": best, "best_padj": f.get("best_padj"),
-                         "n_terms_significant": f.get("n_terms_significant", 0)})
+                         "design_r2": f.get("design_r2"), "best_association": best, "best_padj": f.get("best_padj")})
         return pd.DataFrame(rows)
 
     def factor_weights_for(self, factor: str, dtype: Optional[str] = None, top: Optional[int] = None) -> pd.DataFrame:
@@ -554,30 +609,6 @@ class Bundle:
         if top:
             w = w[w["rank"] <= top]
         return w
-
-    def factor_sets_for(self, factor: str, dtype: Optional[str] = None, entity_type: Optional[str] = None,
-                        ann_type: Optional[str] = None) -> pd.DataFrame:
-        s = self.factor_sets
-        if s.empty:
-            return s
-        s = s[s["factor"] == factor]
-        if dtype:
-            s = s[s["dtype"] == dtype]
-        if entity_type:
-            s = s[s["entity_type"] == entity_type]
-        if ann_type:
-            s = s[s["entity_id"].str.startswith(ann_type + "::")]
-        return s.sort_values("p")
-
-    def factor_groups_for(self, factor: str, dtype: Optional[str] = None) -> pd.DataFrame:
-        """Data-driven groups on one factor, strongest |r| first (descriptive, no test)."""
-        g = self.factor_groups
-        if g.empty:
-            return g
-        g = g[g["factor"] == factor]
-        if dtype:
-            g = g[g["dtype"] == dtype]
-        return g.reindex(g["r"].abs().sort_values(ascending=False).index)
 
     def factor_design_for(self, factor: str) -> pd.DataFrame:
         d = self.factor_design

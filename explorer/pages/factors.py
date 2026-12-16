@@ -10,14 +10,15 @@ from dash import Input, Output, State, html, no_update
 from explorer import components as ui
 from explorer import figures as fg
 from explorer import theme as th
-from explorer.data import JOINT
+from explorer.data import and_list
 
 HELP = ("MOFA+ summarizes all data types with a few latent factors: axes of variation across samples, each a weighted "
         "combination of features. A shared factor moves features of several data types together (a process seen in "
-        "more than one omic); a specific factor moves one data type only. Pick a factor to see its scores across "
-        "samples, whether the design explains it, the features with the largest weights and the groups and terms "
-        "that load on it.")
+        "more than one omic layer); a specific factor moves one data type only. Overview: every factor at a glance; "
+        "click one to open it in Factor Highlight: its scores across samples, whether the design explains it, and "
+        "the features with the largest weights.")
 TOP_WEIGHTS = 50
+SUBTABS = ("overview", "highlight")
 
 
 def _selected(b, search):
@@ -39,30 +40,31 @@ def _pct(v) -> str:
     return "–" if v is None or pd.isna(v) else f"{100 * v:.0f}%"
 
 
-def _training_text(b):
+def _fit_note(b):
+    """The fit in a few numbers: factors kept (shared, unstable), samples, input features per data type (the most
+    variable selected features, up to ``latent_factors.max_features_per_view``), and variance explained.
+    Settings and the factor-vs-design test are described on the Methods tab."""
     lf = b.latent
-    tr, st, tests = lf.get("training", {}), lf.get("settings", {}), lf.get("tests", {})
-    feats = ", ".join(f"{ds} {n:,}" for ds, n in tr.get("features_per_view", {}).items())
-    total = ", ".join(f"{ds} {_pct(v)}" for ds, v in tr.get("r2_total", {}).items())
-    restarts = st.get("n_restarts")
-    lines = [
-        html.Div([html.Span("Model ", className="text-secondary"),
-                  f"{tr.get('method', 'MOFA+')}: {tr.get('n_factors')} factors kept (from {st.get('n_factors')}; "
-                  f"factors explaining < {_pct(st.get('drop_r2'))} of every data type dropped) · "
-                  f"{tr.get('n_samples')} samples · features per data type (most variable): {feats} · "
-                  f"variance explained in total: {total}"]),
-        html.Div(f"Best of {restarts} restarts; stability = median best |r| of a factor with the factors of the other "
-                 f"restarts (≥ {tr.get('stable_min', 0.8):.2f} = stable). Shared = explains ≥ "
-                 f"{_pct(st.get('shared_min_r2'))} of two or more data types." if restarts else ""),
-    ]
-    if tests:
-        unit = tests.get("unit")
-        lines.append(html.Div(
-            f"Factor vs design: GLS on {tests.get('n_samples')} samples" +
-            (f" with a within-{unit} correlation per factor; factors that vary between {unit} units are tested on "
-             f"{tests.get('df_between')} df (between units), others on {tests.get('df_within')} df (within units)"
-             if unit and unit != "sample" else f", {tests.get('df_within')} residual df") + "."))
-    return lines
+    tr, st = lf.get("training", {}), lf.get("settings", {})
+    selected = b.features.loc[b.features["is_selected"].fillna(False).astype(bool), "dtype"].value_counts()
+    cap = st.get("max_features_per_view")
+    inputs = []
+    for ds, n in tr.get("features_per_view", {}).items():
+        of = int(selected.get(ds, 0))
+        inputs.append(f"{th.DTYPE_LABEL.get(ds, ds)} {n:,} of {of:,}" if of > n else f"{th.DTYPE_LABEL.get(ds, ds)} "
+                      f"all {n:,}")
+    total = and_list(f"{_pct(v)} of {ds}" for ds, v in tr.get("r2_total", {}).items())
+    summary = b.factor_summary()
+    stable_min = tr.get("stable_min", 0.8)
+    n_unstable = int((summary["stability"] < stable_min).sum()) if "stability" in summary else 0
+    kept = (f"MOFA+ kept {tr.get('n_factors')} factors ({tr.get('n_shared', 0)} shared across data types"
+            + (f", {n_unstable} unstable across restarts" if n_unstable else "") + f"), fitted to {tr.get('n_samples')} "
+            "samples. ")
+    used = (f"Input features: {and_list(inputs)} selected features"
+            + (f" (the most variable, at most {cap:,} per data type: latent_factors.max_features_per_view in "
+               "analysis.yml)" if cap and any(" of " in i for i in inputs) else "") + ". ")
+    return ui.note([kept, used, f"All factors together explain {total} variance. Details on the ",
+                    html.A("Methods", href="/methods"), " tab."])
 
 
 def layout(b, params):
@@ -77,27 +79,22 @@ def layout(b, params):
     cols = [("factor", None, None, 80), ("factor_class", "class", None, 110), ("stability", None, "num", 90)] + \
            [(f"r2_{ds}", f"% var {ds}", "num", 90) for ds in dtypes] + \
            [("design_r2", "design R²", "num", 100), ("best_association", "strongest design comparison", None, 220),
-            ("best_padj", "padj", "p", 90), ("n_terms_significant", "terms loading", "int", 110)]
+            ("best_padj", "padj", "p", 90)]
     table = summary.copy()
     for c in [f"r2_{ds}" for ds in dtypes]:
         table[c] = 100 * table[c]
-    set_kinds = [{"label": "Data-driven groups", "value": "group"}] + \
-                [{"label": a["label"], "value": a["key"]} for a in b.ann_types
-                 if len(b.factor_sets) and b.factor_sets["entity_id"].str.startswith(a["key"] + "::").any()]
-    set_dtypes = sorted(set(b.factor_sets["dtype"]) | set(b.factor_groups.get("dtype", [])),
-                        key=lambda d: (d != JOINT, d)) if len(b.factor_sets) or len(b.factor_groups) else []
-    return html.Div([
-        header,
-        html.Div(_training_text(b), className="small model-header mb-2"),
+    overview = [
+        _fit_note(b),
         dbc.Row([
             dbc.Col(ui.card("Variance explained per data type", ui.graph("lf-r2", max(220, 34 * len(names) + 90)),
                             subtitle="MOFA+ R² (% of each data type's variance). Click a factor to open it."), lg=5),
             dbc.Col(ui.card("All factors", ui.grid("lf-summary", table, cols, height=max(200, 34 * len(names) + 80),
                                                    export_name="latent_factors"),
                             subtitle="Click a factor to open it. Design R²: share of the factor's variance explained "
-                                     "by the design (descriptive). Terms loading: annotation terms whose features "
-                                     "load on the factor (camera, significant)."), lg=7),
+                                     "by the design (descriptive)."), lg=7),
         ]),
+    ]
+    highlight = [
         html.Div([
             ui.labeled("Factor", ui.dropdown("lf-factor", b.factor_options(), factor, style={"minWidth": "220px"})),
             ui.labeled("Metadata variable", ui.dropdown("lf-var", b.plot_variable_options(), var,
@@ -108,9 +105,9 @@ def layout(b, params):
             dbc.Col(ui.card("Factor scores across samples", ui.graph("lf-scores", 340),
                             subtitle="One point per sample; the line is the level mean."), lg=7),
             dbc.Col(ui.card("Variance of the factor explained by the design", ui.graph("lf-design", 260),
-                            subtitle="All terms together, each term's unique share (dropping a factor also drops "
-                                     "its interactions), and the block beyond the design (gray). Descriptive (least "
-                                     "squares)."), lg=5),
+                            subtitle="All model terms together, each model term's unique share (dropping a factor also "
+                                     "drops its interactions), and the block beyond the design (gray). Descriptive "
+                                     "(least squares)."), lg=5),
         ]),
         ui.card("Factor vs the design", html.Div(id="lf-assoc"),
                 subtitle="GLS of the factor scores on the design, one test per comparison; BH across factors within "
@@ -119,54 +116,12 @@ def layout(b, params):
                 subtitle=f"Top {TOP_WEIGHTS} per data type by |weight|. A positive weight: the feature is higher in "
                          "samples with high factor scores. Standardized weight = weight / SD of the data type's "
                          "weights."),
-        ui.card("Groups and terms that load on the factor", [
-            html.Div([
-                ui.labeled("Sets", ui.dropdown("lf-set-kind", set_kinds, "group", style={"minWidth": "240px"})),
-                ui.labeled("Data type", ui.dropdown(
-                    "lf-set-dtype", [{"label": "All (each set in its scope)", "value": "all"}] +
-                    [{"label": "joint (sets spanning data types)" if d == JOINT else th.DTYPE_LABEL.get(d, d),
-                      "value": d} for d in set_dtypes], "all", style={"minWidth": "240px"})),
-            ], className="controls"),
-            html.Div(id="lf-sets"),
-        ], subtitle="Terms: camera on the factor's weights (competitive, allowing for a small correlation between "
-                    "members), one test per term: jointly when the term spans the data types where the factor is "
-                    "active, otherwise in its data type. Up = the members' weights are larger than other features' "
-                    "(they rise with the factor), Down = smaller. Data-driven groups: described, not tested (r = "
-                    "correlation of the group's eigengene with the factor scores); groups and factors both come from "
-                    "the same co-variation, so a p-value would be circular."),
+    ]
+    return html.Div([
+        header,
+        ui.subtabs("lf-subtabs", [("overview", "Overview", overview), ("highlight", "Factor Highlight", highlight)],
+                   ui.subtab_for(params, SUBTABS, {"factor": "highlight"}, otherwise="overview")),
     ])
-
-
-def _inactive_note(b, f, dtype):
-    """Why a factor has no sets in a data type (it is not active there, or only in one), or None."""
-    r2 = b.factor_info(f).get("r2", {})
-    thr = b.latent.get("settings", {}).get("shared_min_r2")
-    if dtype in r2 and thr is not None and r2[dtype] < thr:
-        return ui.note(f"{f} explains {_pct(r2[dtype])} of the {dtype} variance (below the {_pct(thr)} at which a "
-                       f"factor counts as active), so its {dtype} weights are not interpreted.")
-    if dtype == JOINT:
-        return ui.note(f"{f} is active in one data type only, so no set spans its data types.")
-    return None
-
-
-def _group_table(b, f, dtype):
-    """Data-driven groups on one factor: correlation of each group's eigengene with the factor scores
-    and the members' mean standardized weight. Descriptive: no p-values."""
-    g = b.factor_groups_for(f, dtype)
-    if g.empty:
-        return _inactive_note(b, f, dtype) or ui.note("No group had enough features among the factor inputs.")
-    g = g.assign(group=g["entity_id"],
-                 **{c: b.groups[c].reindex(g["entity_id"]).to_numpy() for c in [f"n_{d}" for d in b.dtypes]})
-    strong = int((g["r"].abs() >= 0.7).sum())
-    caption = (f"{len(g):,} groups, strongest |r| first; {strong:,} with |r| ≥ 0.7. Descriptive: a group that "
-               "tracks a factor shares its pattern across samples, not an independent finding.")
-    return html.Div([html.Div(caption, className="small text-secondary mb-1"),
-                     ui.grid("lf-sets-grid", g, [("group", None, None, 120)] +
-                             b.composition_columns() + [
-                                 ("n", "features with weights", "int", 150), ("dtype", "scope", None, 80),
-                                 ("r", "r (eigengene vs factor)", "num", 170),
-                                 ("effect", "mean standardized weight", "num", 180)], height=380,
-                             export_name=f"{f}_groups")])
 
 
 def _assoc_table(b, factor, fdr):
@@ -176,7 +131,7 @@ def _assoc_table(b, factor, fdr):
     sig = int((a["padj"] < fdr).sum())
     caption = f"{sig} of {len(a)} comparisons significant at FDR < {fdr}."
     variable = a.iloc[0]["variable"]
-    link = html.A("Compare all factors on Feature-Metadata Associations →",
+    link = html.A("Compare all factors on Experimental Design Significance →",
                   href=ui.href("/associations", entity="factor", variable=variable))
     return html.Div([
         html.Div([html.Span(caption, className="me-3"), link], className="small text-secondary mb-1"),
@@ -200,7 +155,7 @@ def _weights(b, factor):
             continue
         cols.append(dbc.Col([html.Div(th.DTYPE_LABEL.get(ds, ds), className="small fw-semibold mb-1"),
                              ui.grid(f"lf-w-{ds}", sub, [("rank", "#", "int", 60), ("feature_id", None, None, 190),
-                                                         ("display_name", "name"), ("group", None, None, 100),
+                                                         ("display_name", "name"), ("group", "Data Group", None, 110),
                                                          ("weight", None, "num", 90),
                                                          ("weight_std", "standardized", "num", 110)],
                                      height=380, export_name=f"{factor}_{ds}_weights")], lg=width))
@@ -211,6 +166,13 @@ def register(app, b):
     if not b.factors_available:
         return
 
+    ui.register_subtabs(app, "lf-subtabs")
+
+    @app.callback(Output("lf-subtabs", "active_tab"), Input("url", "search"), State("url", "pathname"))
+    def subtab(search, pathname):
+        """A factor opened from the Overview (a heatmap cell or a table row) or a link shows in Factor Highlight."""
+        return ui.subtab_for(search, SUBTABS, {"factor": "highlight"}) if pathname == "/factors" else no_update
+
     @app.callback(Output("lf-r2", "figure"), Input("theme", "data"))
     def r2_heatmap(theme):
         return fg.factor_r2_heatmap(b.factor_summary(), b.latent.get("dtypes", []), theme)
@@ -218,10 +180,10 @@ def register(app, b):
     @app.callback(Output("url", "href", allow_duplicate=True), Input("lf-r2", "clickData"),
                   prevent_initial_call=True)
     def heat_click(click):
-        if not click:
-            return no_update
-        cd = click["points"][0].get("customdata")
-        return ui.href("/factors", factor=cd[0]) if cd else no_update
+        """The clicked row's label ("LF2 · shared") names the factor: Dash drops a heatmap point's customdata."""
+        y = (click or {}).get("points", [{}])[0].get("y")
+        factor = str(y).split(" · ", 1)[0] if y else None
+        return ui.href("/factors", factor=factor) if factor in b.factor_names else no_update
 
     @app.callback(Output("url", "href", allow_duplicate=True), Input("lf-factor", "value"), State("url", "search"),
                   State("url", "pathname"), prevent_initial_call=True)
@@ -267,31 +229,3 @@ def register(app, b):
         d = b.factor_design_for(f)
         design_fig = fg.design_r2_bars(d, theme) if len(d) else th.empty_figure(theme, "Not computed", 260)
         return head, scores_fig, design_fig, _assoc_table(b, f, fdr), _weights(b, f)
-
-    @app.callback(Output("lf-sets", "children"), Input("url", "search"), Input("lf-set-kind", "value"),
-                  Input("lf-set-dtype", "value"), Input("filters", "data"))
-    def sets(search, kind, dtype, filters):
-        fdr = (filters or {}).get("fdr", b.fdr)
-        f = _selected(b, search)
-        dtype = None if dtype in (None, "all") else dtype
-        if kind == "group":
-            return _group_table(b, f, dtype)
-        if b.factor_sets.empty:
-            return ui.note("No term tests: no term had enough features among the factor inputs.")
-        s = b.factor_sets_for(f, dtype, entity_type="term", ann_type=kind)
-        s = s.assign(term_name=s["entity_id"].map(b.terms["term_name"]))
-        id_cols = [("entity_id", None, None, 200), ("term_name", "name")]
-        if s.empty:
-            return _inactive_note(b, f, dtype) or ui.note("No terms of this kind were tested for this data type.")
-        s = s.assign(**{c: b.terms[c].reindex(s["entity_id"]).to_numpy() for c in [f"n_{d}" for d in b.dtypes]})
-        sig = s[s["padj"] < fdr]
-        shown = sig if len(sig) else s.head(100)
-        caption = (f"{len(sig):,} of {len(s):,} terms significant at FDR < {fdr}" if len(sig)
-                   else f"None of {len(s):,} terms significant at FDR < {fdr}; showing the 100 smallest p-values")
-        return html.Div([html.Div(caption, className="small text-secondary mb-1"),
-                         ui.grid("lf-sets-grid", shown, id_cols + b.composition_columns() + [
-                             ("n", "features tested", "int", 120), ("dtype", "scope", None, 80),
-                             ("direction", None, None, 90),
-                             ("effect", "mean standardized weight", "num", 180), ("statistic", "camera t", "num", 100),
-                             ("p", "p", "p", 90), ("padj", "padj", "p", 90)], height=380,
-                             export_name=f"{f}_sets")])

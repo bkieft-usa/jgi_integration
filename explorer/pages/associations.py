@@ -1,4 +1,5 @@
-"""Feature-metadata associations: which features, groups, or terms respond to the experimental design."""
+"""Experimental Design Significance: which features, Data Groups, Knowledge Groups, or latent factors respond to the design
+(feature and group associations with metadata)."""
 from __future__ import annotations
 
 from urllib.parse import parse_qs
@@ -12,22 +13,21 @@ from explorer import theme as th
 from explorer.data import JOINT, SET_TEST_OF, contrast_label, reverse_label
 from tools.design import INTERACTION_SEP
 
-ENTITIES = [{"label": "Features", "value": "feature"}, {"label": "Data-driven groups", "value": "group"},
-            {"label": "Knowledge-driven groups", "value": "term"}]
+ENTITIES = [{"label": "Features", "value": "feature"}, {"label": "Data Groups", "value": "group"},
+            {"label": "Knowledge Groups", "value": "term"}]
 HELP = {
     "feature": "Each feature is tested on its per-sample log2 abundance with a linear model of the experimental design "
                "(limma; moderated t for one comparison, moderated F for several). Effect = log2 fold change of a "
                "level over the reference level (pH9 vs pH7 = pH9 minus pH7) between estimated marginal means: the "
                "level means predicted by the model, averaged over the other factors, so each comparison is adjusted "
                "for them. padj: BH within the comparison and data type.",
-    "group": "Each data-driven group is tested once per comparison as a set of features with fry on the same model "
-             "(self-contained: do the members move together, up or down?). A group spanning data types is tested "
-             "jointly across them in paired runs; otherwise in each data type. Effect = mean member log2 FC.",
-    "term": "Each knowledge-driven group (an annotation term such as a pathway, KO or compound class) is tested once "
-            "per comparison with camera on the same model (competitive: do its features respond more than the other "
-            "features of their data type, allowing for a small correlation among members?). A term spanning data "
-            "types is tested jointly across them in paired runs; otherwise in each data type. Effect = mean member "
-            "log2 FC.",
+    "group": "Each Data Group is tested once per comparison with a self-contained set test on the same model "
+             "(do the members move together, up or down?). A Data Group spanning data types is tested jointly "
+             "across them in paired runs; otherwise in each data type. Effect = mean member log2 FC.",
+    "term": "Each Knowledge Group (such as a pathway, KO, or compound class) is tested once per comparison with a "
+            "competitive set test on the same model (do its features respond more than the other features of their "
+            "data type, allowing for a small correlation among members?). A Knowledge Group spanning data types is "
+            "tested jointly across them in paired runs; otherwise in each data type. Effect = mean member log2 FC.",
     "factor": "Each shared latent factor (MOFA+, see the Latent Factors tab) is tested on its per-sample scores: one "
               "generalized least squares fit of the design per factor, with the factor's own within-block "
               "correlation, and ordinary t / F tests whose degrees of freedom count blocks for comparisons between "
@@ -48,9 +48,9 @@ def layout(b, params):
     variable = params.get("variable", b.variables[0] if b.variables else None)
     at_opts = [{"label": a["label"], "value": a["key"]} for a in b.ann_types]
     return html.Div([
-        ui.page_header("Feature-Metadata Associations",
-                       "Pick a design variable and a comparison to list the features, data-driven groups, or "
-                       "knowledge-driven terms that respond significantly. Click a point or a row to open it."),
+        ui.page_header("Feature and Group Associations with Metadata",
+                       "Pick a design variable and a comparison to list the features, Data Groups, or "
+                       "Knowledge Groups that respond significantly. Click a point or a row to open it."),
         html.Div(_model_header(b), className="mb-2"),
         html.Div([
             ui.labeled("Test", ui.dropdown("as-entity", _entities(b), entity, style={"minWidth": "210px"})),
@@ -74,13 +74,13 @@ def layout(b, params):
 
 
 def _model_header(b):
+    """The design formula, then warnings: design notes, problems with a data type's fit (within-block
+    correlation, prior df), and comparisons that could not be estimated."""
     d = b.design
-    lines = b.model_lines()
     body = [html.Div([html.Span("Model ", className="text-secondary"), html.Code(d.get("formula", "–")),
                       html.Span(" (automatic: no design in project.yml)" if d.get("source") == "auto" else "",
                                 className="text-secondary")])]
-    body += [html.Div(line) for line in lines]
-    warn = [ui.note(n, "warn") for n in d.get("notes", [])]
+    warn = [ui.note(n, "warn") for n in d.get("notes", []) + b.model_warnings()]
     skipped = b.manifest.get("skipped_comparisons", [])
     if skipped:
         warn.append(ui.note("Not estimable from the sampled combinations (not tested): " + "; ".join(skipped), "warn"))
@@ -149,9 +149,9 @@ def register(app, b):
         info = b.comparison(variable, cmp) or {"kind": "t", "df": 1}
         notes = []
         if entity in SET_ENTITIES and info["kind"] == "F":
-            notes.append(ui.note("Set tests (fry for groups, camera for terms) are run for one-degree-of-freedom "
-                                 "comparisons only: pick a pairwise comparison, a slope, a simple effect or a named "
-                                 "contrast."))
+            notes.append(ui.note("Set tests (self-contained for Data Groups, competitive for Knowledge Groups) "
+                                 "are run for one-degree-of-freedom comparisons only: pick a pairwise comparison, a slope, a simple "
+                                 "effect, or a named contrast."))
             return th.empty_figure(theme, "No set tests for multi-df comparisons"), html.Div(), notes
         sign = -1 if flip and b.is_pairwise(variable, cmp) else 1
         label = reverse_label(cmp) if sign == -1 else cmp
@@ -174,9 +174,10 @@ def register(app, b):
             df["hover_count"] = df["composition"].fillna("") + "; " + df["n"].map(lambda n: f"{int(n):,}") + " tested"
         if entity in SET_ENTITIES and dtype in (JOINT, "all") and b.set_info.get("joint"):
             notes.append(ui.note("Each set is tested once, in one scope: a set with features of several data types "
-                                 "jointly (dtype 'joint': all its features together; fry puts every feature on the "
-                                 "scale of its own residual standard deviation, and camera compares the set with the "
-                                 "other features of its own data types), every other set in its own data type."))
+                                 "jointly (dtype 'joint': all its features together; the self-contained test puts "
+                                 "every feature on the scale of its own residual standard deviation, and the "
+                                 "competitive test compares the set with the other features of its own data types), "
+                                 "every other set in its own data type."))
         if df.empty:
             return th.empty_figure(theme, "No tests for this selection"), html.Div(), notes
         if entity == "feature":
@@ -185,7 +186,7 @@ def register(app, b):
             df["group"] = df["entity_id"].map(b.features["group"])
             df["display_name"] = df["entity_id"].map(b.features["display_name"])
             id_col, extra = "feature_id", [("display_name", "name"), ("dtype", None, None, 70),
-                                           ("group", "group", None, 120)]
+                                           ("group", "Data Group", None, 120)]
         elif entity == "group":
             df["full_name"] = df["entity_id"] + "  (" + df["entity_id"].map(b.groups["composition"]).fillna("") + ")"
             df["name"] = df["entity_id"]
@@ -211,7 +212,8 @@ def register(app, b):
         else:
             xlab = b.effect_axis_label(entity, variable, label)
             fig = fg.volcano(df, theme, fdr, xlab, detail_col="hover_count" if entity in SET_ENTITIES else None)
-            stat_name = {"feature": "moderated t", "group": "fry t", "factor": "GLS t", "term": "camera t"}
+            stat_name = {"feature": "moderated t", "group": "set test t (self-contained)", "factor": "GLS t",
+                         "term": "set test t (competitive)"}
             effect_header = {"feature": "log2 FC", "factor": "score difference"}.get(entity, "mean log2 FC")
             effect_cols = [("effect", effect_header, "num", 120), ("statistic", stat_name[entity], "num", 110)]
         sig = df[df["padj"] < fdr].sort_values("p")
@@ -219,7 +221,8 @@ def register(app, b):
         name = contrast_label(label)
         caption = f"{name}: {len(sig):,} of {len(df):,} significant at FDR < {fdr}" if len(sig) else \
             f"{name}: none significant at FDR < {fdr}; showing the 200 smallest p-values"
-        cols = [(id_col, None, None, 230)] + extra + effect_cols + [("p", "p", "p", 90), ("padj", "padj", "p", 90)]
+        cols = [(id_col, "Data Group" if id_col == "group" else None, None, 230)] + extra + effect_cols + \
+            [("p", "p", "p", 90), ("padj", "padj", "p", 90)]
         table = html.Div([html.Div(caption, className="small text-secondary mb-1"),
                           ui.grid("as-grid", shown, cols, height=460, export_name=f"associations_{variable}")])
         return fig, table, notes
