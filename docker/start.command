@@ -7,7 +7,7 @@
 #   Linux:  ./start.command
 #
 #   ./start.command             newest published image (ghcr.io/bkieft-usa/jgi-integration:latest, for any CPU)
-#   ./start.command --dev       your local build of docker/Dockerfile-dev (:dev), with dev/docker-compose-dev.yml
+#   ./start.command --dev       your local build of the dev target of docker/Dockerfile (:dev), with dev/docker-compose-dev.yml
 #   tag=<tag> ./start.command   a specific published image, e.g. tag=1.2.0 or tag=sha-1a2b3c4
 #
 # Leave this window open while you work. Press Ctrl+C here (or close the window) to stop the container.
@@ -64,7 +64,7 @@ if ! docker info >/dev/null 2>&1; then
 fi
 if [ "$dev" -eq 1 ] && ! docker image inspect "ghcr.io/bkieft-usa/jgi-integration:${tag}" >/dev/null 2>&1; then
     die "no local image ghcr.io/bkieft-usa/jgi-integration:${tag}. Build it from your jgi_integration checkout:
-  docker build -t ghcr.io/bkieft-usa/jgi-integration:${tag} -f docker/Dockerfile-dev ."
+  docker build --target dev -t ghcr.io/bkieft-usa/jgi-integration:${tag} -f docker/Dockerfile ."
 fi
 docker compose version >/dev/null 2>&1 || die "'docker compose' is missing. Update Docker Desktop, or install the docker-compose-plugin on Linux."
 

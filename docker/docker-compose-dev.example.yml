@@ -1,6 +1,6 @@
 services:
   jgi-integration:
-    image: ghcr.io/bkieft-usa/jgi-integration:${tag:-dev}   # local build of docker/Dockerfile-dev
+    image: ghcr.io/bkieft-usa/jgi-integration:${tag:-dev}   # local build of docker/Dockerfile --target dev
     container_name: jgi-integration
     volumes:
       - ${PWD}/../../jgi_integration:/home/jovyan/work/jgi_integration # update path to local copy of repo for dev
