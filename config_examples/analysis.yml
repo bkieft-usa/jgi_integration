@@ -80,12 +80,9 @@ analysis:
     seed: 0
 
   pathway_enrichment:
-    # Which terms the explorer tests. Applies to the enrichment of every annotation type in every
-    # data-driven group (data-type-stratified hypergeometric, one feature per compound) and to the set
-    # tests of terms. Computed when the explorer bundle is built.
+    # Which Knowledge Groups (annotation terms) the explorer uses: their set tests, coherence test and
+    # counts per Data Group (one feature per compound). Applied when the explorer bundle is built.
     exclude_global_maps: true         # drop the KEGG global and overview maps (map011xx/map012xx); other databases are unaffected
-    min_features_per_pathway: 2       # drop terms with fewer than this many grouped features before testing
-    min_features_per_group: 2         # do not test groups with fewer than this many features (one per compound)
     max_term_fraction: 0.25           # drop terms holding more than this share of the annotated features (root-like terms); null keeps all
 
   annotation:

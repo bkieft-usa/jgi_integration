@@ -9,6 +9,6 @@ explorer:
   adduct_min_r: 0.9           # minimum correlation across samples for adduct/isotope flags
   condition_specific_rate: 0.8  # "condition-specific detection": detected in >= this share of one condition, absent in another
   genomic_window: 10          # genes either side: genome neighbours of tx/px features (context) and the locus view
-  seed: 0                     # layouts, embeddings and the member sample of large terms in Find Co-varying Features are reproducible
+  seed: 0                     # layouts, embeddings and the member sample of large terms in Discover Relationships are reproducible
 # The experimental design (factors, block, contrasts) is user_settings.design in project.yml; the
-# term filters (term/group sizes, global maps) are analysis.pathway_enrichment in analysis.yml.
+# Knowledge Group filters (global maps, very broad terms) are analysis.pathway_enrichment in analysis.yml.
