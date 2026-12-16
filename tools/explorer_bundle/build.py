@@ -22,20 +22,23 @@ describes them in full):
    (``tools.design``); the manifest records what it means and, for comparisons between
    repeated-measures units, the units on each side.
 2. Data-driven sets: the run's groups (and the MOFA+ factors of the ``latent_factors`` stage,
-   tested against the design, interpreted with camera of terms on their weights and related to
-   the groups descriptively, ``tools.explorer_bundle.factors``).
+   tested against the design, ``tools.explorer_bundle.factors``).
 3. Knowledge-driven sets: the annotation long table, with the number of data types per term.
 4. Bait -> co-varying features: computed live in the explorer from ``abundance_z``
    (``explorer.bait``); nothing is tested.
-5. Knowledge vs data, descriptive (``tools.explorer_bundle.covariation``): per term, its coherence (mean
-   correlation between members) beside random sets of features of the same data types and annotation
-   type, and how its grouped features spread over the data-driven groups beside random sets. The
-   groups are never named after terms. Terms over-represented in a group are listed on that group's
-   page: data-type-stratified exact hypergeometric test, BH per annotation type over every term x group
-   pair that could share a feature (``tools.explorer_bundle.enrichment``).
+5. Knowledge vs data, two tests that answer different questions:
+   - coherence (``tools.explorer_bundle.covariation``): do all of a term's features rise and fall together?
+     A permutation test of its mean correlation between members against random sets of features of the same
+     data types and annotation type, BH per annotation type over distinct feature sets. Independent of the
+     grouping.
+   - enrichment (``tools.explorer_bundle.enrichment``): are a term's grouped features concentrated in one
+     data-driven group? One min-p permutation test per term over the groups, BH once across all annotation
+     types over distinct grouped feature sets.
+   Descriptive beside them (``tools.explorer_bundle.knowledge.term_group_counts``): how many of a term's
+   features each group holds. The groups are never named after terms.
 
 Counting units: features that measure one compound (same compound key) count once, through a
-representative feature, in every test that counts features (enrichment, set tests).
+representative feature, in every analysis that counts features (set tests, coherence, counts).
 """
 from __future__ import annotations
 
@@ -60,9 +63,10 @@ from tools import metadata as md
 from tools import preprocessing as prep
 from tools.explorer_bundle import context as cx
 from tools.explorer_bundle import covariation as cov
+from tools.explorer_bundle import enrichment as en
 from tools.explorer_bundle import embed, redundancy, structure
-from tools.explorer_bundle import enrichment as enr
 from tools.explorer_bundle import factors as fac
+from tools.explorer_bundle import knowledge as kn
 from tools.explorer_bundle import network as net
 from tools.explorer_bundle import settests as stt
 from tools.explorer_bundle import stats as st
@@ -72,7 +76,7 @@ log = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 9
 BUNDLE_DIRNAME = "explorer"
-P_VALUE_COLUMNS = {"p", "padj", "best_padj"}
+P_VALUE_COLUMNS = {"p", "padj", "best_padj", "coherence_p", "coherence_padj", "enrichment_p", "enrichment_padj"}
 JOINT = "joint"
 
 DEFAULT_CONFIG = {
@@ -302,29 +306,6 @@ def _comparison(m: DatasetModel, key: Tuple[str, str]) -> Optional[dz.Comparison
     return next((c for c in m.design.comparisons if (c.variable, c.label) == key), None)
 
 
-def between_unit_replication(m: DatasetModel, c: dz.Comparison) -> Optional[dict]:
-    """``{"block", "n_units", "units"}`` when the comparison involves an effect that is constant
-    within each repeated-measures unit (e.g. treatment, when the unit is a culture): it is then
-    replicated by units, not samples. ``units`` counts the units on each side of a two-level
-    comparison. ``None`` for within-unit comparisons and designs without a block."""
-    d = m.design
-    if d.block_ids is None:
-        return None
-    between = st.between_columns(d.X, d.block_ids)
-    involved = np.any(np.abs(np.atleast_2d(c.L)) > 1e-12, axis=0)
-    if not (involved & between).any():
-        return None
-    out = {"block": d.block_label(), "n_units": int(len(set(d.block_ids))), "units": None}
-    if c.sides is not None and d.meta is not None:
-        blocks = pd.Series(d.block_ids, index=d.meta.index)
-        counts = []
-        for cond in c.sides:
-            rows = np.logical_and.reduce([d.meta[f].to_numpy() == str(v) for f, v in cond.items()])
-            counts.append(int(blocks[rows].nunique()))
-        out["units"] = counts
-    return out
-
-
 def feature_tests(models: Dict[str, DatasetModel], writer: _AssocWriter) -> Dict[Tuple[str, str, str], np.ndarray]:
     """Moderated t/F per feature and comparison; BH within each comparison and data type (the FDR of each
     data type's list does not depend on how many features of another data type respond).
@@ -400,7 +381,7 @@ def set_tests(models: Dict[str, DatasetModel], set_pairs: Dict[str, pd.DataFrame
         joint_index = [row_of[ds].index for ds in models]
         start = sum(len(row_of[ds]) for ds in models)
         joint_row = pd.Series(np.arange(start), index=pd.Index(np.concatenate([np.asarray(i) for i in joint_index])))
-        dts = pd.Series(enr.dtype_of(joint_row.index))
+        dts = pd.Series(kn.dtype_of(joint_row.index))
         for kind, pairs in set_pairs.items():
             s = _rows_by_set(pairs, joint_row, min_size)
             joint_sets[kind] = {k: v for k, v in s.items() if dts.iloc[v].nunique() > 1}  # spans data types
@@ -490,27 +471,6 @@ def _joint_possible(models: Dict[str, DatasetModel], pairing: str) -> Tuple[bool
 def counting_units(run: RunData, feature_ids, mean_abundance: pd.Series) -> pd.DataFrame:
     """``feature_id, compound_key, representative, duplicate_of`` for ``feature_ids``."""
     return redundancy.units_from_annotation_table(run.annotations, feature_ids, run.dataset_names, mean_abundance)
-
-
-def usable_terms(long_ann: pd.DataFrame, units: set, settings: dict) -> pd.DataFrame:
-    """Feature-term rows of ``long_ann`` that the set tests use: counting units only, KEGG global maps
-    excluded and the largest terms (above ``max_term_fraction`` of the annotated features of the type)
-    dropped, as in the enrichment test."""
-    sub = long_ann[long_ann["feature_id"].isin(units)].drop_duplicates(["ann_type", "term_id", "feature_id"])
-    if settings["exclude_global_maps"]:
-        sub = sub[~sub["term_id"].astype(str).str.match(enr.KEGG_GLOBAL_MAP_RE)]
-    frac = settings.get("max_term_fraction")
-    if frac is not None and len(sub):
-        n_ann = sub.groupby("ann_type")["feature_id"].transform("nunique")
-        size = sub.groupby(["ann_type", "term_id"])["feature_id"].transform("size")
-        sub = sub[size <= frac * n_ann]
-    return sub.reset_index(drop=True)
-
-
-def term_pairs(usable: pd.DataFrame) -> pd.DataFrame:
-    """``entity_id, feature_id`` of the set-test terms (rows of ``usable_terms``)."""
-    return pd.DataFrame({"entity_id": (usable["ann_type"] + "::" + usable["term_id"].astype(str)).to_numpy(),
-                         "feature_id": usable["feature_id"].to_numpy()})
 
 
 def condition_labels(sample_meta: pd.DataFrame, spec: dz.DesignSpec, types: Dict[str, str]) -> Tuple[str, pd.Series]:
@@ -607,15 +567,15 @@ def build_explorer_bundle(
     explorer_config: Optional[dict] = None,
     dataset_names: Optional[List[str]] = None,
     design_config: Optional[dict] = None,
-    enrichment_config: Optional[dict] = None,
+    term_filter_config: Optional[dict] = None,
     datasets_config: Optional[dict] = None,
     run_info: Optional[dict] = None,
     force: bool = False,
 ) -> str:
     """Compute and write ``<analysis_dir>/explorer/``. Returns the bundle path.
 
-    ``design_config``: ``user_settings.design`` (project.yml); ``enrichment_config``:
-    ``analysis.pathway_enrichment`` (term/group filters for every term test)."""
+    ``design_config``: ``user_settings.design`` (project.yml); ``term_filter_config``:
+    ``analysis.pathway_enrichment`` (the term filters of every term analysis)."""
     out = bundle_dir_for(analysis_dir)
     if not force and bundle_is_current(analysis_dir, design_config):
         log.info(f"Explorer bundle is current: {out}")
@@ -625,7 +585,7 @@ def build_explorer_bundle(
     unknown = set(cfg) - set(DEFAULT_CONFIG)
     if unknown:
         raise ValueError(f"explorer config: unknown keys {sorted(unknown)}; allowed: {sorted(DEFAULT_CONFIG)}")
-    enrich_cfg = enr.enrichment_settings(enrichment_config)
+    term_filters = kn.term_filter_settings(term_filter_config)
     run_info = dict(run_info or {})
     os.makedirs(out, exist_ok=True)
     for f in os.listdir(out):     # a rebuild keeps no table of an earlier build (removed tables, factors not refitted)
@@ -673,7 +633,6 @@ def build_explorer_bundle(
     all_ids = pd.Index(run.z_all.index.astype(str))   # integrated = tested (load_run checks)
     ann = run.annotations[run.annotations["feature_id"].isin(all_ids)]
     long_ann = annot.explode_all(ann, ann_types)
-    term_names = long_ann.drop_duplicates(["ann_type", "term_id"]).set_index(["ann_type", "term_id"])["term_name"]
     units = counting_units(run, all_ids, mean_abundance)
     reps = set(units.loc[units["representative"], "feature_id"])
     duplicates = set(units.loc[~units["representative"], "feature_id"])
@@ -687,8 +646,8 @@ def build_explorer_bundle(
     # ---- associations -------------------------------------------------------------------
     t0 = time.time()
     joint, joint_reason = _joint_possible(models, run.pairing)
-    usable = usable_terms(long_ann, reps, enrich_cfg)   # set tests
-    tpairs = term_pairs(usable)
+    usable = kn.usable_terms(long_ann, reps, term_filters)   # every term analysis
+    tpairs = kn.term_pairs(usable)
     real_groups = groups[~groups.map(md.is_noise_label)]
     gpairs = pd.DataFrame({"entity_id": real_groups.to_numpy(), "feature_id": real_groups.index})
     gpairs = gpairs[gpairs["feature_id"].isin(reps)]
@@ -701,7 +660,7 @@ def build_explorer_bundle(
                                 writer)
         tick("set tests", t0)
         t0 = time.time()
-        E, ginfo, kme = _group_scores(run.z_selected, groups)   # eigengenes: display and factor groups
+        E, ginfo, kme = _group_scores(run.z_selected, groups)   # eigengenes (display only)
         lf = run.latent
         lf_tables, lf_summary = {}, {"available": False}
         if lf is not None and lf.skipped:
@@ -709,12 +668,9 @@ def build_explorer_bundle(
         elif lf is not None:
             f_assoc, f_design, f_info = fac.factor_design_tests(lf, spec, run.sample_metadata)
             writer.write(f_assoc)
-            f_sets = fac.factor_set_tests(lf, {"term": tpairs}, int(cfg["min_set_size"]), joint)
-            f_groups = fac.factor_group_table(lf, E, gpairs, int(cfg["min_set_size"]))
             lf_tables = {"factors": lf.factors.rename_axis("sample_id").reset_index(),
-                         "factor_weights": fac.weights_long(lf), "factor_design": f_design, "factor_sets": f_sets,
-                         "factor_groups": f_groups}
-            lf_summary = _latent_summary(lf, f_assoc, f_design, f_sets, f_info, float(cfg["fdr"]))
+                         "factor_weights": fac.weights_long(lf), "factor_design": f_design}
+            lf_summary = _latent_summary(lf, f_assoc, f_design, f_info)
             tick("latent factors", t0)
     finally:
         writer.close()
@@ -728,19 +684,17 @@ def build_explorer_bundle(
     sample_coords, explained = embed.sample_embedding(run.z_selected, seed=cfg["seed"])
     tick("eigengenes and sample embedding", t0)
 
-    # ---- knowledge vs data: term coherence and spread (descriptive), enrichment (counting units) -------
+    # ---- knowledge vs data: coherence test (features move together?), enrichment test (concentrated in
+    #      one group?); counts per group (descriptive) -----------------------------------------------------
     t0 = time.time()
-    at_keys = [a.key for a in ann_types]
-    unit_groups = groups[groups.index.isin(reps)]
     covariation = cov.term_covariation(run.z_all, tpairs, int(cfg["min_set_size"]), seed=cfg["seed"])
-    spread = cov.term_spread(long_ann, unit_groups, at_keys, min_term_size=enrich_cfg["min_term_size"],
-                             exclude_global_maps=enrich_cfg["exclude_global_maps"],
-                             max_term_fraction=enrich_cfg["max_term_fraction"], seed=cfg["seed"])
-    tick("term coherence and spread", t0)
+    tick("term coherence", t0)
     t0 = time.time()
-    enrich, enrich_family = enr.enrichment_table(long_ann, unit_groups, at_keys, **enrich_cfg)
-    enrich["term_name"] = [term_names.get((a, t), "") for a, t in zip(enrich["ann_type"], enrich["term_id"])]
-    tick("enrichment", t0)
+    enrichment = en.term_enrichment(usable, groups, int(cfg["min_set_size"]), seed=cfg["seed"])
+    tick("term enrichment", t0)
+    t0 = time.time()
+    term_groups = kn.term_group_counts(usable, groups)
+    tick("term counts per group", t0)
 
     # ---- feature network and layout ------------------------------------------------------
     t0 = time.time()
@@ -771,7 +725,7 @@ def build_explorer_bundle(
 
     # ---- feature table ---------------------------------------------------------------------
     feats = pd.DataFrame(index=pd.Index(all_ids, name="feature_id"))
-    feats["dtype"] = enr.dtype_of(feats.index)
+    feats["dtype"] = kn.dtype_of(feats.index)
     gene_coords = run.gene_coords.set_index("feature_id") if len(run.gene_coords) else None
     feats["display_name"] = (_display_names(run.annotations, run.dataset_names, gene_coords)
                              .reindex(feats.index).fillna(""))
@@ -819,28 +773,26 @@ def build_explorer_bundle(
         gt["best_variable"] = gt["group"].map(best["variable"])
         gt["best_contrast"] = gt["group"].map(best["contrast"])
         gt["best_padj"] = gt["group"].map(best["padj"])
-    sig = enrich[enrich["padj"] < cfg["fdr"]]
-    gt["n_enriched_terms"] = gt["group"].map(sig.groupby("group").size()).fillna(0).astype(int)
     gt = gt.sort_values("size", ascending=False).reset_index(drop=True)
 
     # ---- term table ------------------------------------------------------------------------
     tt = long_ann.groupby(["ann_type", "term_id"]).agg(term_name=("term_name", "first"),
                                                       n_features=("feature_id", "nunique")).reset_index()
     lg = long_ann.assign(group=groups.reindex(long_ann["feature_id"]).to_numpy(),
-                         dtype=enr.dtype_of(long_ann["feature_id"]))
+                         dtype=kn.dtype_of(long_ann["feature_id"]))
     tt = tt.merge(lg.dropna(subset=["group"]).groupby(["ann_type", "term_id"])["feature_id"].nunique()
                   .rename("n_grouped").reset_index(), on=["ann_type", "term_id"], how="left")
     dt = lg.groupby(["ann_type", "term_id", "dtype"]).size().unstack(fill_value=0)
     for ds in dt.columns:
         tt[f"n_{ds}"] = pd.MultiIndex.from_frame(tt[["ann_type", "term_id"]]).map(dt[ds].to_dict()).fillna(0).astype(int)
     tt["n_dtypes"] = (tt[[f"n_{ds}" for ds in dt.columns]] > 0).sum(axis=1).astype(int) if len(dt.columns) else 0
-    tt = tt.merge(spread, on=["ann_type", "term_id"], how="left")
     tt["n_grouped"] = tt["n_grouped"].fillna(0).astype(int)
     label_of = {a.key: a.label for a in ann_types}
     tt["ann_label"] = tt["ann_type"].map(label_of)
     tt["entity_id"] = tt["ann_type"] + "::" + tt["term_id"]
     tt["is_tested"] = tt["entity_id"].isin(set(tpairs["entity_id"]))
     tt = tt.merge(covariation, on="entity_id", how="left")
+    tt = tt.merge(enrichment, on="entity_id", how="left")
     tbest = _best_set_results(out, "term")
     if not tbest.empty:
         tt["best_contrast"] = tt["entity_id"].map(tbest["variable"] + ": " + tbest["contrast"])
@@ -885,7 +837,7 @@ def build_explorer_bundle(
     _write(E.rename_axis("group").reset_index(), out, "group_eigengenes")
     _write(T.rename_axis("entity_id").reset_index(), out, "term_eigengenes")
     _write(tt, out, "terms")
-    _write(enrich, out, "enrichment")
+    _write(term_groups, out, "term_groups")
     _write(edges, out, "feature_edges")
     _write(context_edges, out, "context_edges")
     _write(positions, out, "gene_coords")
@@ -906,9 +858,7 @@ def build_explorer_bundle(
         c = next(v for v in cs.values() if v is not None)
         comparisons.append({"variable": key[0], "label": key[1], "kind": c.kind, "df": c.df, "named": c.named,
                             "meaning": c.meaning,
-                            "datasets": [ds for ds, v in cs.items() if v is not None],
-                            "between_units": {ds: rep for ds, v in cs.items() if v is not None
-                                              for rep in [between_unit_replication(models[ds], v)] if rep}})
+                            "datasets": [ds for ds, v in cs.items() if v is not None]})
     manifest = {
         "schema_version": SCHEMA_VERSION,
         "built_at": datetime.now().isoformat(timespec="seconds"),
@@ -918,6 +868,7 @@ def build_explorer_bundle(
         "dataset_names": run.dataset_names,
         "n_samples": int(run.z_all.shape[1]),
         "sample_ids": [str(c) for c in run.z_all.columns],
+        "n_raw_features": {ds: int(n) for ds, n in run.n_raw.items()},   # raw_data.csv, before any filter
         "n_features": int(len(all_ids)),
         "n_selected": int(run.z_selected.shape[0]),
         "n_grouped": int(len(groups)),
@@ -934,17 +885,20 @@ def build_explorer_bundle(
                         "block": m.design.block_label() or None,
                         "n_blocks": int(len(set(m.design.block_ids))) if m.design.block_ids is not None else None,
                         "block_correlation": round(m.rho, 4) if m.design.block_ids is not None else None,
-                        "df_prior": None if not np.isfinite(m.fit.df_prior) else round(float(m.fit.df_prior), 2)}
+                        "df_prior": None if not np.isfinite(m.fit.df_prior) else round(float(m.fit.df_prior), 2),
+                        "df_prior_infinite": bool(np.isinf(m.fit.df_prior))}
                    for ds, m in models.items()},
         "set_tests": set_summary,
         "latent_factors": lf_summary,
         "condition_column": cond_name,
         "counting_units": {"n_compound_duplicates": int(len(duplicates)), "n_adduct_flags": int(len(adducts))},
-        "enrichment_settings": enrich_cfg,
-        "enrichment_family": enrich_family,
-        "term_covariation": {"n_random_sets": cov.N_RANDOM, "percentile": cov.COVARY_PERCENTILE,
-                             "min_set_size": int(cfg["min_set_size"]),
-                             "by_type": cov.covariation_summary(covariation, tt[["entity_id", "n_dtypes"]])},
+        "term_filters": term_filters,
+        "term_covariation": {"n_random_sets": cov.N_RANDOM, "max_random_sets": cov.MAX_RANDOM,
+                             "min_exceed": cov.MIN_EXCEED, "percentile": cov.DISPLAY_PERCENTILE,
+                             "min_set_size": int(cfg["min_set_size"])},
+        "term_enrichment": {"n_random_sets": cov.N_RANDOM, "max_random_sets": cov.MAX_RANDOM,
+                            "min_exceed": cov.MIN_EXCEED, "min_grouped": int(cfg["min_set_size"]),
+                            "n_tests": int((enrichment["entity_id"] == enrichment["enrichment_set"]).sum())},
         "outlier_filter": outlier_settings(datasets_config, run.dataset_names),
         "mx_input": mx_input_summary(datasets_config, run.dataset_names),
         "sample_pca_explained": explained,
@@ -970,8 +924,7 @@ def build_explorer_bundle(
     return out
 
 
-def _latent_summary(lf, assoc: pd.DataFrame, design_r2: pd.DataFrame, sets: pd.DataFrame, info: dict,
-                    fdr: float) -> dict:
+def _latent_summary(lf, assoc: pd.DataFrame, design_r2: pd.DataFrame, info: dict) -> dict:
     """Manifest entry for the latent factors: training settings, and per factor its class,
     stability, variance explained per data type, design R2 and strongest association."""
     var = lf.variance
@@ -985,11 +938,10 @@ def _latent_summary(lf, assoc: pd.DataFrame, design_r2: pd.DataFrame, sets: pd.D
             "factor": f, "factor_class": str(var.at[f, "factor_class"]),
             "stability": None if pd.isna(st_) else round(float(st_), 3),
             "r2": {ds: round(float(var.at[f, ds]), 4) for ds in dtypes},
-            "design_r2": None if "design (all terms)" not in d else round(float(d["design (all terms)"]), 3),
+            "design_r2": None if "design (all model terms)" not in d else round(float(d["design (all model terms)"]), 3),
             "best_variable": None if a.empty else a.iloc[0]["variable"],
             "best_contrast": None if a.empty else a.iloc[0]["contrast"],
             "best_padj": None if a.empty else float(a.iloc[0]["padj"]),
-            "n_terms_significant": int(((sets["factor"] == f) & (sets["padj"] < fdr)).sum()) if len(sets) else 0,
         })
     return {"available": True, "training": {k: v for k, v in lf.info.items() if k != "settings"},
             "settings": lf.info.get("settings", {}), "tests": info, "dtypes": dtypes, "factors": factors}

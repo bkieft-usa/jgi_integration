@@ -65,6 +65,7 @@ class RunData:
     latent: Optional["LatentFactorData"] = None
     mx_network: pd.DataFrame = field(default_factory=lambda: pd.DataFrame(columns=MX_NETWORK_COLUMNS))
     gene_coords: pd.DataFrame = field(default_factory=lambda: pd.DataFrame(columns=GENE_COORD_COLUMNS))
+    n_raw: Dict[str, int] = field(default_factory=dict)   # dataset -> features in raw_data.csv (before any filter)
 
 
 @dataclass
@@ -85,8 +86,8 @@ ANALYSIS_SOURCES = ["integrated_data.csv", "integrated_data_selected.csv", "inte
                     "feature_annotation_table.csv", "feature_network_node_table.csv",
                     "feature_network_edge_table.csv", f"{LATENT_DIR}/training.json",
                     f"{LATENT_DIR}/factors.csv", f"{LATENT_DIR}/variance_explained.csv"]
-DATASET_SOURCES = ["outlier_filtered_data.csv", "detected_mask.csv", "input_report.json", "filtered_data.csv",
-                   "effective_library_size.csv", "molecular_network.csv", "gene_coordinates.csv"]
+DATASET_SOURCES = ["raw_data.csv", "outlier_filtered_data.csv", "detected_mask.csv", "input_report.json",
+                   "filtered_data.csv", "effective_library_size.csv", "molecular_network.csv", "gene_coordinates.csv"]
 MX_NETWORK_COLUMNS = ["source", "target", "cosine"]
 GENE_COORD_COLUMNS = ["feature_id", "gene_id", "seqid", "start", "end", "strand", "product", "name"]
 
@@ -153,6 +154,15 @@ def load_dataset(proc_dir: str, ds: str, datasets_config: Optional[dict] = None)
             raise ValueError(f"'{ds}': filtered_data.csv / effective_library_size.csv do not match "
                              "outlier_filtered_data.csv; rerun the normalize stage.")
     return DatasetData(ds, log_data, detected, state, counts, lib)
+
+
+def raw_feature_count(proc_dir: str, ds: str, datasets_config: Optional[dict] = None) -> int:
+    """Features in the dataset's ``raw_data.csv``: the input table before linking, the presence/magnitude
+    filters and the replicate outlier filter."""
+    path = os.path.join(proc_dir, dataset_dir_name(ds, datasets_config), "raw_data.csv")
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"'{ds}': no raw_data.csv at {path}; rerun the pipeline from the 'link' stage.")
+    return int(len(pd.read_csv(path, usecols=[0], low_memory=False)))
 
 
 def load_context(proc_dir: str, dataset_names: List[str], datasets_config: Optional[dict] = None
@@ -234,6 +244,7 @@ def load_run(analysis_dir: str, dataset_names: Optional[List[str]] = None,
                 raise ValueError(f"'{ds}': outlier_filtered_data.csv and integrated_data.csv hold different features; "
                                  "rerun the pipeline from the 'scale' stage.")
             datasets[ds] = data
+    n_raw = {ds: raw_feature_count(proc_dir, ds, datasets_config) for ds in datasets}
 
     structure_dir = os.path.join(a, "grouping_structure")
     sources = {os.path.relpath(p, proc_dir): os.path.getmtime(p)
@@ -241,7 +252,7 @@ def load_run(analysis_dir: str, dataset_names: Optional[List[str]] = None,
     mx_network, gene_coords = load_context(proc_dir, dataset_names, datasets_config)
     return RunData(a, dataset_names, pairing, z_all, z_sel, metadata, sample_meta, datasets, ann, groups, edges,
                    structure_dir if os.path.isdir(structure_dir) else None, sources, load_latent_factors(a),
-                   mx_network, gene_coords)
+                   mx_network, gene_coords, n_raw)
 
 
 def read_json(path: str, default=None):

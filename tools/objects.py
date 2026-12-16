@@ -43,14 +43,16 @@ _REMOVED_ENRICHMENT_KEYS = {
     "background": "removed: the background is every counting unit (one per compound) that carries at least one "
                   "term of the type; very broad terms are limited with max_term_fraction.",
 }
-# Display-only keys of the removed enrich stage (its heatmaps). They never changed a test, so a config
-# that still sets them is accepted with a warning rather than refused.
+# Keys that no longer change anything: the removed enrich stage's heatmap settings and the size limits of
+# the removed term-in-group enrichment test. A config that still sets them is accepted with a warning.
 _OBSOLETE_ENRICHMENT_KEYS = ("alpha", "bipartite_only", "top_n", "rank_by", "trend_sort_by", "trend_collapse_by",
-                             "trend_agg", "selected_pathways", "label_max_chars", "trend_cmap", "missing_token")
+                             "trend_agg", "selected_pathways", "label_max_chars", "trend_cmap", "missing_token",
+                             "min_features_per_pathway", "min_features_per_group")
 
 
 def obsolete_config_keys(config: Dict[str, Any]) -> List[str]:
-    """Keys of the removed enrich stage's heatmaps still present in a merged configuration."""
+    """Keys of ``analysis.pathway_enrichment`` that no longer change anything, still present in a merged
+    configuration."""
     pe = (config.get('analysis') or {}).get('pathway_enrichment') or {}
     return [f"analysis.pathway_enrichment.{k}" for k in _OBSOLETE_ENRICHMENT_KEYS if k in pe]
 
@@ -289,8 +291,8 @@ class Project:
                              + "\n  - ".join(removed))
         obsolete = obsolete_config_keys(self.config)
         if obsolete:
-            log.warning(f"No longer used: {', '.join(obsolete)}. The enrich stage was removed; the explorer "
-                        "computes enrichment. These keys can be deleted from analysis.yml.")
+            log.warning(f"No longer used: {', '.join(obsolete)}. Only exclude_global_maps and max_term_fraction "
+                        "remain in analysis.pathway_enrichment; these keys can be deleted from analysis.yml.")
         self.PI_name = self.project_config['PI_name']
         self.proposal_ID = self.project_config['proposal_ID']
         self.data_types = self.project_config['dataset_list']
@@ -1683,7 +1685,7 @@ class Analysis(BaseDataHandler):
         return build_explorer_bundle(self.output_dir, explorer_config=explorer_config,
                                      dataset_names=self.dataset_names,
                                      design_config=self.project.design_config,
-                                     enrichment_config=self.analysis_parameters.get('pathway_enrichment'),
+                                     term_filter_config=self.analysis_parameters.get('pathway_enrichment'),
                                      datasets_config=self.datasets_config,
                                      run_info={
                                          "project_name": self.project.project_name,

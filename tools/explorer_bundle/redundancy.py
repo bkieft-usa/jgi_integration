@@ -2,7 +2,7 @@
 
 * ``compound_units`` - features that share a compound key (planar InChIKey of the best library
   match) measure the same compound, typically in several chromatography/polarity modes. One
-  representative counts for enrichment and set tests: the best library
+  representative counts for set tests and Knowledge Group coherence: the best library
   score, ties broken by the higher mean log abundance, then by feature ID (label-free). The
   other features keep their own rows everywhere else, marked ``duplicate_of``.
 * ``adduct_flags`` - within one chromatography/polarity block, two features that co-elute

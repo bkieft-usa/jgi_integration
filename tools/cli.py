@@ -120,7 +120,7 @@ def run_context(analysis_dir: str) -> dict:
     return {
         "dataset_names": dataset_names,
         "design_config": (project_cfg.get("user_settings") or {}).get("design") or None,
-        "enrichment_config": analysis_cfg.get("pathway_enrichment"),
+        "term_filter_config": analysis_cfg.get("pathway_enrichment"),
         "datasets_config": datasets_cfg,
         "run_info": {
             "project_name": (project_cfg.get("user_settings") or {}).get("project_name") or os.path.basename(project_dir),
