@@ -1,5 +1,6 @@
-"""Explorer bundle: statistics, annotation parsing, enrichment, and end-to-end builds."""
+"""Explorer bundle: statistics, annotation parsing, term coherence and enrichment, and end-to-end builds."""
 import json
+import math
 import os
 
 import numpy as np
@@ -7,12 +8,13 @@ import pandas as pd
 import pytest
 from scipy import stats as sps
 
-from tests.explorer_fixtures import make_run, run_info
+from tests.explorer_fixtures import RAW_EXTRA, make_run, run_info
 from tools import annotation_types as annot
 from tools import design as dz
 from tools import metadata as md
 from tools.explorer_bundle import covariation as cv
-from tools.explorer_bundle import enrichment as enr
+from tools.explorer_bundle import enrichment as en
+from tools.explorer_bundle import knowledge as kn
 from tools.explorer_bundle import build
 from tools.explorer_bundle import redundancy as rd
 from tools.explorer_bundle import stats as st
@@ -179,7 +181,7 @@ def test_annotation_registry_parsing():
 
 
 def test_usable_terms_drop_global_maps_and_oversized_terms_for_every_consumer():
-    """Set tests and enrichment share the term filters."""
+    """Set tests, coherence and the per-group counts share the term filters."""
     feats = [f"tx_{i}" for i in range(6)] + [f"mx_{i}" for i in range(4)]
     rows = [(f, "kegg_pathway", "map01100") for f in feats]                 # global map: everything
     rows += [(f, "kegg_pathway", "map00010") for f in ("tx_0", "mx_0")]
@@ -188,14 +190,27 @@ def test_usable_terms_drop_global_maps_and_oversized_terms_for_every_consumer():
     rows += [(f, "metacyc_pathway", "PWY-1") for f in ("tx_1", "mx_1")]
     rows += [("mx_9", "kegg_pathway", "map00020")]                          # not a counting unit
     long_ann = pd.DataFrame(rows, columns=["feature_id", "ann_type", "term_id"]).assign(term_name="")
-    settings = enr.enrichment_settings({"max_term_fraction": 0.5})
-    usable = build.usable_terms(long_ann, set(feats), settings)
+    settings = kn.term_filter_settings({"max_term_fraction": 0.5})
+    usable = kn.usable_terms(long_ann, set(feats), settings)
     kept = set(zip(usable["ann_type"], usable["term_id"]))
     assert {("kegg_pathway", "map00010"), ("metacyc_pathway", "PWY-1")} <= kept
     assert not kept & {("kegg_pathway", "map01100"), ("metacyc_pathway", "PWY-BIG"), ("kegg_pathway", "map00020")}
-    pairs = build.term_pairs(usable)
+    pairs = kn.term_pairs(usable)
     assert {"kegg_pathway::map00010", "metacyc_pathway::PWY-1"} <= set(pairs["entity_id"])
-    assert enr.KEGG_GLOBAL_MAP_RE.match("path:map01100") and not enr.KEGG_GLOBAL_MAP_RE.match("rn00010")
+    assert kn.KEGG_GLOBAL_MAP_RE.match("path:map01100") and not kn.KEGG_GLOBAL_MAP_RE.match("rn00010")
+
+
+def test_term_group_counts_count_features_per_data_group():
+    """How many of a term's features each Data Group holds (per data type), beside the term's size; noise
+    and ungrouped features count in the size only."""
+    usable = pd.DataFrame({"ann_type": "kegg_pathway", "term_id": ["map00010"] * 6 + ["map00020"] * 2,
+                           "feature_id": ["tx_1", "tx_2", "mx_3_hilic_pos", "tx_4", "tx_5", "tx_6", "tx_4", "tx_7"]})
+    groups = pd.Series({"tx_1": "g1", "tx_2": "g1", "mx_3_hilic_pos": "g1", "tx_4": "g2", "tx_5": "noise",
+                        "tx_7": "g2"})                                          # tx_6 is not grouped
+    c = kn.term_group_counts(usable, groups).set_index(["term_id", "group"])
+    assert c.loc[("map00010", "g1"), ["k", "k_tx", "k_mx", "K"]].tolist() == [3, 2, 1, 6]
+    assert c.loc[("map00010", "g2"), "k"] == 1 and c.loc[("map00020", "g2"), ["k", "K"]].tolist() == [2, 2]
+    assert "noise" not in set(c.index.get_level_values("group"))
 
 
 def test_metadata_variable_inference():
@@ -206,54 +221,6 @@ def test_metadata_variable_inference():
     assert md.infer_metadata_variables(meta, ["tx", "mx"], requested=["group"]) == ["group"]
     types = md.infer_variable_types(pd.DataFrame({"t": range(10), "c": list("ab") * 5}), ["t", "c"])
     assert types == {"t": "continuous", "c": "categorical"}
-
-
-def test_stratified_hypergeometric_matches_enumeration():
-    from scipy.stats import hypergeom
-    assert np.isclose(enr.stratified_hypergeom_sf(3, [(50, 10, 8)]), hypergeom.sf(2, 50, 10, 8))
-    strata = [(30, 6, 5), (20, 8, 4)]
-    p1 = hypergeom.pmf(np.arange(6), *strata[0])
-    p2 = hypergeom.pmf(np.arange(5), *strata[1])
-    joint = np.add.outer(np.arange(6), np.arange(5))
-    for k in range(0, 10):
-        brute = float((np.outer(p1, p2) * (joint >= k)).sum())
-        assert np.isclose(enr.stratified_hypergeom_sf(k, strata), brute), k
-
-
-def _composition_only(rng):
-    """Groups and terms that each hold one data type, with no other relation."""
-    feats = [f"tx_{i}" for i in range(200)] + [f"mx_{i}_hilic_pos" for i in range(200)]
-    groups = pd.Series([f"g{rng.integers(0, 4)}" if f.startswith("tx") else f"g{rng.integers(4, 8)}"
-                        for f in feats], index=feats)
-    rows = [(f, "kegg_pathway", f"map{rng.integers(0, 10) + (0 if f.startswith('tx') else 10):05d}", "")
-            for f in feats]
-    return groups, pd.DataFrame(rows, columns=["feature_id", "ann_type", "term_id", "term_name"])
-
-
-def test_enrichment_ignores_data_type_composition():
-    from scipy.stats import hypergeom
-    rng = np.random.default_rng(11)
-    groups, long = _composition_only(rng)
-    tab, family = enr.enrichment_table(long, groups, ["kegg_pathway"], max_term_fraction=None)
-    assert (tab["padj"] > 0.05).mean() > 0.95
-    # the unstratified test calls tx terms enriched in tx groups by composition alone
-    unstrat = hypergeom.sf(tab["k"] - 1, tab["N"], tab["K"], tab["n"])
-    assert (unstrat < 0.05).sum() > 10 * max((tab["p"] < 0.05).sum(), 1)
-
-
-def test_enrichment_corrects_over_every_possible_pair():
-    """200 two-feature terms and 200 two-feature groups, unrelated: a single shared feature (p ~ 0.01)
-    is listed for ~400 pairs, but the family is all 40,000 pairs that could share one."""
-    rng = np.random.default_rng(12)
-    feats = [f"tx_{i}" for i in range(400)]
-    groups = pd.Series(np.repeat([f"g{i}" for i in range(200)], 2), index=rng.permutation(feats))
-    terms = np.repeat([f"map9{i:04d}" for i in range(200)], 2)
-    long = pd.DataFrame({"feature_id": rng.permutation(feats), "ann_type": "kegg_pathway", "term_id": terms,
-                         "term_name": ""})
-    tab, family = enr.enrichment_table(long, groups, ["kegg_pathway"], max_term_fraction=None)
-    assert family == {"kegg_pathway": 200 * 200}
-    assert (tab["k"] == 1).sum() > 300 and (tab["padj"] > 0.05).all()
-    assert (st.bh_adjust(tab["p"].to_numpy()) < 0.05).sum() > 300    # BH over the listed pairs only
 
 
 def test_feature_bh_is_per_data_type():
@@ -281,36 +248,10 @@ def test_feature_bh_is_per_data_type():
     assert (t["padj"] < 0.05).sum() <= 2
 
 
-def test_between_unit_comparisons_report_units_per_side():
-    from tests.test_design import CFG, porphyridium_like
-    meta = porphyridium_like()                       # block [treatment, replicate] repeats a factor
-    df = pd.DataFrame(np.random.default_rng(15).normal(8, 1, (50, 36)), index=[f"tx_{i}" for i in range(50)],
-                      columns=meta.index)
-    _, model = _fit(df, meta, CFG)
-    lab = {(c.variable, c.label): c for c in model.design.comparisons}
-    rep = build.between_unit_replication(model, lab[("treatment", "pH9 vs pH7")])
-    assert rep["units"] == [3, 3] and rep["block"] == "treatment+replicate"
-    assert build.between_unit_replication(model, lab[("timeofday", "PM vs AM")]) is None   # within each culture
-
-
-def test_term_spread_is_descriptive_share_in_top_group_beside_random_features():
-    groups = pd.Series({"tx_1": "g1", "tx_2": "g1", "mx_3_hilic_pos": "g1", "tx_4": "g2", "tx_5": "noise",
-                        "tx_6": "g2", "tx_7": "g2", "tx_8": "g3", "tx_9": "g4"})
-    rows = [(f, "kegg_pathway", "map00010", "") for f in ("tx_1", "tx_2", "mx_3_hilic_pos", "tx_4", "tx_5")]
-    rows += [(f, "kegg_pathway", "map00020", "") for f in ("tx_6", "tx_7")]
-    rows += [(f, "kegg_pathway", "map00030", "") for f in ("tx_8", "tx_9")]
-    long = pd.DataFrame(rows, columns=["feature_id", "ann_type", "term_id", "term_name"])
-    c = cv.term_spread(long, groups, ["kegg_pathway"], max_term_fraction=None).set_index("term_id")
-    assert c.loc["map00010", "top_group"] == "g1" and c.loc["map00010", "n_groups"] == 2
-    assert np.isclose(c.loc["map00010", "concentration"], 3 / 4)          # noise members are not counted
-    assert c.loc["map00020", "concentration"] == 1.0 and c.loc["map00020", "top_group"] == "g2"
-    # random pairs of the 7 grouped tx features (g1 x2, g2 x3, g3, g4) usually fall in two groups
-    assert c.loc["map00020", "n_groups_random"] == 2 and c.loc["map00030", "n_groups"] == 2
-
-
 def test_term_coherence_against_random_sets_of_the_same_kind():
     """A term whose members share a profile co-varies more than random features; a random term does not.
-    The random sets come from features with the same annotation type and keep the term's data-type mix."""
+    The random sets come from features with the same annotation type and keep the term's data-type mix;
+    more are drawn only while too few reach the term."""
     rng = np.random.default_rng(3)
     ids = [f"tx_{i}" for i in range(150)] + [f"mx_{i}_hilic_pos" for i in range(100)]
     z = pd.DataFrame(rng.normal(size=(len(ids), 12)), index=ids)
@@ -321,16 +262,161 @@ def test_term_coherence_against_random_sets_of_the_same_kind():
     pairs = pd.DataFrame({"entity_id": ["kegg_pathway::coherent"] * len(coherent) + ["kegg_pathway::random"] * len(rand)
                           + ["kegg_pathway::bg"] * 200 + ["kegg_pathway::tiny"] * 2,
                           "feature_id": coherent + rand + list(rng.choice(ids, 200, replace=False)) + ids[30:32]})
-    out = cv.term_covariation(z, pairs, min_size=3, n_random=400, seed=1).set_index("entity_id")
+    out = cv.term_covariation(z, pairs, min_size=3, n_random=400, max_random=10_000, seed=1).set_index("entity_id")
     assert "kegg_pathway::tiny" not in out.index                            # fewer than min_size features
     c, r = out.loc["kegg_pathway::coherent"], out.loc["kegg_pathway::random"]
-    assert c["covaries"] and c["random_percentile"] == 100 and c["coherence"] > 0.5
-    assert not r["covaries"] and abs(r["coherence"]) < 0.2
+    assert c["coherence_n_random"] == 10_000 and c["coherence_p"] == 1 / 10_001 and c["coherence_padj"] < 0.01
+    assert c["coherence"] > 0.5
+    assert r["coherence_n_random"] == 400 and r["coherence_p"] > 0.05 and r["coherence_padj"] > 0.05
+    assert abs(r["coherence"]) < 0.2
     assert c["coherence_random"] < c["coherence_random_95"] < c["coherence"]
     # the same mean correlation as a data-driven group's coherence
     U = cv.unit_rows(z.loc[coherent].to_numpy())
     r_mat = np.corrcoef(z.loc[coherent].to_numpy())
     assert np.isclose(cv.mean_correlation(U[None])[0], r_mat[np.triu_indices(len(coherent), 1)].mean())
+
+
+def test_term_coherence_p_values_are_calibrated_without_signal():
+    """Without any shared signal, coherence p-values are uniform and BH lets at most a stray one through (on
+    such null families a run has any discovery about 5% of the time, as BH allows)."""
+    rng = np.random.default_rng(8)
+    ids = [f"tx_{i}" for i in range(300)]
+    z = pd.DataFrame(rng.normal(size=(len(ids), 12)), index=ids)
+    pairs = pd.DataFrame([(f"kegg_pathway::t{t}", f) for t in range(150)
+                          for f in rng.choice(ids, 5, replace=False)], columns=["entity_id", "feature_id"])
+    out = cv.term_covariation(z, pairs, min_size=3, seed=2)
+    assert 0.02 < (out["coherence_p"] < 0.05).mean() < 0.09 and (out["coherence_padj"] <= 0.05).sum() <= 2
+
+
+def test_random_sets_are_uniform_subsets():
+    """Both samplers (redraw for small sets, Floyd's algorithm for large ones) give every subset of the pool
+    the same chance, and the summed rows of a random set equal the rows of the drawn set."""
+    rng = np.random.default_rng(4)
+    for P, k in [(9, 2), (6, 3), (8, 6)]:                  # k * k <= P redraws; the others use Floyd
+        draws = np.sort(cv._sample(rng, np.arange(P), k, 60_000), axis=1)
+        assert (np.diff(draws, axis=1) > 0).all()          # no repeats within a set
+        subsets, counts = np.unique(draws, axis=0, return_counts=True)
+        assert len(subsets) == math.comb(P, k) and sps.chisquare(counts).pvalue > 0.001
+    U = cv.unit_rows(rng.normal(size=(40, 6))).astype(np.float32)
+    pool = np.arange(5, 35)
+    for k in (3, 12):
+        sums = cv._random_sums(U, np.random.default_rng(9), pool, k, 500)
+        assert np.allclose(sums, U[cv._sample(np.random.default_rng(9), pool, k, 500)].sum(axis=1), atol=1e-5)
+
+
+def test_identical_terms_count_once_and_shares_split_by_size():
+    """Terms scored on exactly the same features share a member set: one test, one BH slot, one result."""
+    rng = np.random.default_rng(5)
+    ids = [f"tx_{i}" for i in range(120)]
+    z = pd.DataFrame(rng.normal(size=(len(ids), 12)), index=ids)
+    z.loc[ids[:4]] = rng.normal(size=12) + rng.normal(0, 0.3, (4, 12))          # one coherent set of 4
+    big = list(rng.choice(ids[10:], 30, replace=False))
+    terms = {"R1": ids[:4], "R2": ids[:4], "R3": ids[:4],                         # three identical reactions
+             "R4": ids[:3], "R5": big, "R6": ids[50:58]}
+    pairs = pd.DataFrame([(f"kegg_reaction::{t}", f) for t, fs in terms.items() for f in fs],
+                         columns=["entity_id", "feature_id"])
+    out = cv.term_covariation(z, pairs, min_size=3, n_random=200, max_random=2_000, seed=1).set_index("entity_id")
+    same = out.loc[["kegg_reaction::R1", "kegg_reaction::R2", "kegg_reaction::R3"]]
+    assert (same["member_set"] == "kegg_reaction::R1").all() and (same["n_same_members"] == 3).all()
+    assert same["coherence"].nunique() == 1 and same["coherence_padj"].nunique() == 1
+    assert same["coherence_padj"].iloc[0] < 0.05
+    assert out.at["kegg_reaction::R4", "member_set"] == "kegg_reaction::R4"     # a subset is its own set
+    assert out.at["kegg_reaction::R4", "n_same_members"] == 1
+    sets = out[out.index == out["member_set"]]                                  # BH over the 4 distinct sets
+    np.testing.assert_allclose(sets["coherence_padj"], st.bh_adjust(sets["coherence_p"].to_numpy()))
+    assert [cv.size_band(n) for n in (3, 5, 6, 20, 21)] == ["≤5 features"] * 2 + ["6–20 features"] * 2 + \
+        [">20 features"]
+
+
+def _enrichment_data(rng, n_groups=8, per_group=(30, 10)):
+    """Grouped features: ``n_groups`` Data Groups of ``per_group`` (tx, mx) features each, plus noise."""
+    groups = {}
+    for g in range(n_groups):
+        for i in range(per_group[0]):
+            groups[f"tx_{g}_{i}"] = f"group_{g}"
+        for i in range(per_group[1]):
+            groups[f"mx_{g}_{i}_hilic_pos"] = f"group_{g}"
+    for i in range(20):
+        groups[f"tx_n_{i}"] = "noise"
+    return pd.Series(groups)
+
+
+def _terms(rows):
+    return pd.DataFrame([(f, at, t, "") for at, t, fs in rows for f in fs],
+                        columns=["feature_id", "ann_type", "term_id", "term_name"])
+
+
+def test_term_enrichment_finds_a_concentrated_term_once_over_all_groups():
+    """One test per term over every Data Group: concentrated features find their Data Group; scattered ones do
+    not. Noise is not a Data Group, and a term needs min_grouped grouped features."""
+    rng = np.random.default_rng(11)
+    groups = _enrichment_data(rng)
+    ids = groups.index[groups != "noise"]
+    conc = [f"tx_3_{i}" for i in range(8)] + [f"mx_3_{i}_hilic_pos" for i in range(3)] + ["tx_5_0", "tx_6_0"]
+    scattered = list(rng.choice(ids, 13, replace=False))
+    bg = [(f"T{t}", list(rng.choice(ids, 6, replace=False))) for t in range(40)]
+    usable = _terms([("kegg_module", "conc", conc), ("kegg_module", "scattered", scattered),
+                     ("kegg_module", "noisy", ["tx_n_0", "tx_n_1", "tx_n_2", "tx_1_0", "tx_2_0"])] +
+                    [("kegg_module", t, fs) for t, fs in bg])
+    out = en.term_enrichment(usable, groups, min_grouped=3, seed=1).set_index("entity_id")
+    assert list(out.reset_index().columns) == en.ENRICHMENT_COLUMNS
+    c = out.loc["kegg_module::conc"]
+    assert c["enrichment_group"] == "group_3" and c["enrichment_k"] == 11 and c["enrichment_n"] == 13
+    assert c["enrichment_p"] < 1e-3 and c["enrichment_padj"] < 0.01
+    assert out.at["kegg_module::scattered", "enrichment_padj"] > 0.05
+    assert "kegg_module::noisy" not in out.index               # 2 grouped features: noise does not count
+
+
+def test_stratified_tails_match_brute_force_and_respect_data_types():
+    """The per-Data-Group score is P(sum of per-type hypergeometric draws >= k), and a Data Group made mostly of
+    one data type does not look enriched for a term of that type."""
+    N, n_gs = {"mx": 20, "tx": 30}, {"mx": np.array([15, 5]), "tx": np.array([5, 25])}
+    comp = (("mx", 3), ("tx", 2))
+    T = en.stratified_tails(N, n_gs, comp)
+    rng = np.random.default_rng(2)
+    draws = (rng.hypergeometric(15, 5, 3, 200_000) + rng.hypergeometric(5, 25, 2, 200_000))
+    for k in range(6):
+        assert abs(T[0, k] - (draws >= k).mean()) < 0.005
+    assert np.isclose(T[0, 0], 1.0) and T.shape == (2, 6)
+    # 3 mx features in an mx-rich group are about what chance gives; the same 3 in tx-rich group_1 are not
+    mx_rich = en.stratified_tails(N, n_gs, (("mx", 3),))
+    assert mx_rich[0, 3] > 0.3 and mx_rich[1, 3] < 0.01
+
+
+def test_term_enrichment_pools_bh_across_types_and_merges_identical_sets():
+    """Terms with identical grouped features, in any annotation type, are one test (counted under the first by
+    annotation type, then ID); BH runs once over the distinct sets of every type."""
+    rng = np.random.default_rng(12)
+    groups = _enrichment_data(rng)
+    ids = groups.index[groups != "noise"]
+    conc = [f"tx_2_{i}" for i in range(6)]
+    rows = [("kegg_module", "M1", conc), ("kegg_reaction", "R1", conc), ("kegg_reaction", "R2", conc + ["tx_n_0"]),
+            ("ec", "E1", conc[:5])]
+    rows += [(at, f"T{t}", list(rng.choice(ids, 5, replace=False))) for at in ("ec", "kegg_module") for t in range(15)]
+    out = en.term_enrichment(_terms(rows), groups, min_grouped=3, seed=3).set_index("entity_id")
+    same = out.loc[["kegg_module::M1", "kegg_reaction::R1", "kegg_reaction::R2"]]    # noise member ignored
+    assert (same["enrichment_set"] == "kegg_module::M1").all() and (same["enrichment_n_same"] == 3).all()
+    assert same["enrichment_p"].nunique() == 1 and same["enrichment_padj"].nunique() == 1
+    assert out.at["ec::E1", "enrichment_set"] == "ec::E1"                          # a subset is its own test
+    tested = out[out.index == out["enrichment_set"]]
+    assert len(tested) == 1 + 1 + 30
+    np.testing.assert_allclose(tested["enrichment_padj"], st.bh_adjust(tested["enrichment_p"].to_numpy()))
+
+
+def test_term_enrichment_p_values_are_calibrated_without_signal():
+    """With Data Group labels unrelated to the terms, the min-p over Data Groups is valid: at every level a no
+    larger share of p-values falls below it (the statistic is discrete, so p-values bunch above, not below), and
+    BH lets at most a stray one through."""
+    rng = np.random.default_rng(13)
+    groups = _enrichment_data(rng, n_groups=12, per_group=(20, 8))
+    ids = groups.index[groups != "noise"]
+    rows = [("kegg_pathway", f"T{t}", list(rng.choice(ids, int(rng.integers(3, 12)), replace=False)))
+            for t in range(300)]
+    out = en.term_enrichment(_terms(rows), groups, min_grouped=3, seed=4)
+    out = out[out["entity_id"] == out["enrichment_set"]]
+    assert 0.02 < (out["enrichment_p"] < 0.05).mean() < 0.09 and (out["enrichment_padj"] <= 0.05).sum() <= 2
+    for level in (0.01, 0.05, 0.1, 0.2):
+        assert (out["enrichment_p"] <= level).mean() < level + 3 * math.sqrt(level * (1 - level) / len(out))
 
 
 def test_compound_units_keep_best_library_match():
@@ -378,8 +464,11 @@ def test_bundle_files_and_no_unnamed_columns(built):
     method, a, out = built
     m = json.load(open(os.path.join(out, "manifest.json")))
     assert m["grouping_method"] == method and m["schema_version"] == 9
+    feats = _pq(out, "features")
+    integrated = feats["feature_id"].str.split("_").str[0].value_counts()
+    assert m["n_raw_features"] == {ds: int(integrated[ds]) + RAW_EXTRA[ds] for ds in ("tx", "mx")}
     for name in ("samples", "features", "abundance_z", "abundance_log", "annotations_long", "groups", "terms",
-                 "enrichment", "associations", "group_eigengenes", "term_eigengenes", "feature_edges", "detection",
+                 "term_groups", "associations", "group_eigengenes", "term_eigengenes", "feature_edges", "detection",
                  "context_edges", "gene_coords"):
         df = _pq(out, name)
         assert not any(str(c).startswith("Unnamed") for c in df.columns), name
@@ -391,7 +480,7 @@ def test_bundle_files_and_no_unnamed_columns(built):
     assert m["variables"] == ["organism"]
     assert set(m["models"]) == {"tx", "mx"} and m["models"]["tx"]["method"] == "limma-trend"
     assert m["set_tests"]["joint"] is True and m["set_tests"]["tests"] == {"group": "fry", "term": "camera"}
-    for gone in ("agreement", "discovery_votes", "discovery_calibration", "coupling_pairs"):
+    for gone in ("agreement", "discovery_votes", "discovery_calibration", "coupling_pairs", "enrichment"):
         assert not os.path.exists(os.path.join(out, f"{gone}.parquet")), gone
     assert "coupling" not in m
     assert m["counting_units"] == {"n_compound_duplicates": 1, "n_adduct_flags": 1}
@@ -420,20 +509,21 @@ def test_bundle_recovers_planted_signals(built):
     st_rows = sets[sets["entity_type"].isin(["group", "term"])]
     joint_ids = st_rows.loc[st_rows["dtype"] == "joint", "entity_id"]
     assert len(joint_ids) and not joint_ids.isin(st_rows.loc[st_rows["dtype"] != "joint", "entity_id"]).any()
-    enr = _pq(out, "enrichment")
-    m1 = enr[(enr["ann_type"] == "kegg_module") & (enr["term_id"] == "M00001")].set_index("group")
-    assert m1.loc["group_1", "padj"] < 0.05
-    rnd = enr[(enr["ann_type"] == "kegg_module") & (enr["term_id"] == "M00099")]
-    assert (rnd["padj"] > 0.05).all()
-    # knowledge vs data, descriptive: the planted module co-varies and stays together; the random one does not
+    # knowledge vs data: the planted module co-varies (coherence test); the random one does not
     terms = _pq(out, "terms").set_index("entity_id")
-    assert terms.at["kegg_module::M00001", "covaries"] and not terms.at["kegg_module::M00099", "covaries"]
-    assert terms.at["kegg_module::M00001", "n_groups"] < terms.at["kegg_module::M00001", "n_groups_random"]
-    m = json.load(open(os.path.join(out, "manifest.json")))
-    km = m["term_covariation"]["by_type"]["kegg_module"]
-    assert km["n_covary"] >= 1 and km["n_scored"] == int(terms.loc[terms["ann_type"] == "kegg_module",
-                                                                     "coherence"].notna().sum())
-    assert "top_term" not in _pq(out, "groups").columns                   # groups are never named after a term
+    assert terms.at["kegg_module::M00001", "coherence_padj"] < 0.05
+    assert terms.at["kegg_module::M00099", "coherence_padj"] > 0.05
+    assert not {"n_groups", "n_groups_random", "concentration", "top_group"} & set(terms.columns)   # no spread
+    # enrichment test: the planted module's grouped features are concentrated in group_1; the random one's are not
+    assert terms.at["kegg_module::M00001", "enrichment_group"] == "group_1"
+    assert terms.at["kegg_module::M00001", "enrichment_padj"] < 0.05
+    assert terms.at["kegg_module::M00099", "enrichment_padj"] > 0.05
+    assert not {"p", "padj", "n_random"} & set(terms.columns)       # each test's columns are named after it
+    # counts per Data Group, descriptive: group_1 holds most of the planted module
+    tg = _pq(out, "term_groups")
+    m1 = tg[(tg["ann_type"] == "kegg_module") & (tg["term_id"] == "M00001")].set_index("group")
+    assert m1["k"].idxmax() == "group_1" and m1.at["group_1", "k"] >= 10 and (m1["K"] >= m1["k"].sum()).all()
+    assert not {"top_term", "n_enriched_terms"} & set(_pq(out, "groups").columns)   # groups never named after a term
     # p-values keep float64 precision (float32 would underflow strong effects to 0)
     assert assoc["p"].dtype == np.float64
 
@@ -445,7 +535,7 @@ def test_bundle_counting_units_and_ms_flags(built):
     assert feats.loc["mx_008_hilic_pos", "adduct_of"] == "mx_009_hilic_pos"
     assert "Na" in feats.loc["mx_008_hilic_pos", "adduct_relation"]
     assert feats.loc[feats["dtype"] == "mx", ["mz", "rt"]].notna().all().all()
-    # the duplicate is in no set test and no enrichment count
+    # the duplicate is in no set test and no Knowledge Group count
     assoc = _pq(out, "associations")
     g = feats.loc["mx_014_hilic_pos", "group"]
     n_mx = assoc[(assoc["entity_type"] == "group") & (assoc["entity_id"] == g) & (assoc["dtype"] == "mx")]["n"]
@@ -467,7 +557,7 @@ def test_bundle_network_and_method_specific_structure(built):
     native = json.load(open(os.path.join(out, "native_structure.json")))
     groups = _pq(out, "groups").set_index("group")
     feats = _pq(out, "features").set_index("feature_id")
-    enr = _pq(out, "enrichment")
+    tg = _pq(out, "term_groups")
     grouped = feats.dropna(subset=["group"])
     assert grouped[["x", "y"]].notna().all().all()               # every grouped feature is placed
     assert feats.loc[feats["group"].isna(), "x"].isna().all()
@@ -484,7 +574,7 @@ def test_bundle_network_and_method_specific_structure(built):
         assert dict(zip(native["leaf_groups"], native["leaf_sizes"])) == grouped["group"].value_counts().to_dict()
     if method == "hdbscan":
         assert groups.loc["noise", "is_noise"]
-        assert "noise" not in set(enr["group"])                  # noise is never tested as a group
+        assert "noise" not in set(tg["group"])                   # noise is never counted as a Data Group
         assert int(m["n_noise"]) == 25
 
 
@@ -576,15 +666,9 @@ def test_bundle_latent_factors(tmp_path):
     assert set(fa["test"]) == {"GLS t"} and set(fa["entity_id"]) == {f["factor"] for f in lf["factors"]}
     weights = pd.read_parquet(os.path.join(out, "factor_weights.parquet"))
     assert set(weights["dtype"]) == {"tx", "mx"} and (weights.groupby(["dtype", "factor"])["rank"].min() == 1).all()
-    sets = pd.read_parquet(os.path.join(out, "factor_sets.parquet"))
-    assert set(sets["entity_type"]) == {"term"}                          # camera for terms only
-    fgroups = pd.read_parquet(os.path.join(out, "factor_groups.parquet"))
-    assert "p" not in fgroups.columns and "padj" not in fgroups.columns  # groups are described, not tested
-    assert fgroups["r"].abs().max() > 0.8                                # planted groups track a factor
-    # one scope per set: a set tested jointly for a factor is not also tested per data type
-    joint = sets[sets["dtype"] == "joint"].set_index(["factor", "entity_type", "entity_id"]).index
-    per = sets[sets["dtype"] != "joint"].set_index(["factor", "entity_type", "entity_id"]).index
-    assert not joint.isin(per).any()
+    for gone in ("factor_sets", "factor_groups"):                    # no Knowledge or Data Group tests on factors
+        assert not os.path.exists(os.path.join(out, f"{gone}.parquet")), gone
+    assert all("n_terms_significant" not in f for f in lf["factors"])
 
 
 def test_bundle_without_latent_factors_and_staleness(tmp_path):
@@ -612,6 +696,13 @@ def test_bundle_refuses_mismatched_integrated_and_tested_features(tmp_path):
     df = pd.read_csv(path, index_col=0)
     df.iloc[1:].to_csv(path)
     with pytest.raises(ValueError, match="different features"):
+        build_explorer_bundle(a, run_info=run_info("network_modules"), force=True)
+
+
+def test_bundle_refuses_a_run_without_raw_data(tmp_path):
+    a = make_run(str(tmp_path), "network_modules")
+    os.remove(os.path.join(os.path.dirname(a), "metabolomics", "raw_data.csv"))
+    with pytest.raises(FileNotFoundError, match="raw_data.csv"):
         build_explorer_bundle(a, run_info=run_info("network_modules"), force=True)
 
 

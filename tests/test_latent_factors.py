@@ -108,30 +108,4 @@ def test_factor_tests_are_calibrated_with_between_within_df():
     # the same GLS t with the sample-level residual df (22) would be anti-conservative
     t = assoc.loc[assoc["contrast"] == "b vs a", "statistic"].to_numpy()
     assert np.mean(2 * sps.t.sf(np.abs(t), 22) < 0.05) > np.mean(p < 0.05) + 0.02
-    assert set(r2["term"]) == {"design (all terms)", "trt", "block"}
-
-
-def test_camera_on_weights_finds_a_set_loading_on_a_factor():
-    rng = np.random.default_rng(4)
-    samples = [f"s{i}" for i in range(20)]
-    tx_ids = pd.Index([f"tx_f{i}" for i in range(300)])
-    w = rng.normal(size=300)
-    w[:15] += 4                                         # the planted set loads positively on LF1
-    mx_ids = pd.Index([f"mx_f{i}" for i in range(200)])
-    w_mx = rng.normal(size=200) * 1e-3
-    w_mx[:15] += 4e-3                                   # tiny but "structured" weights where LF1 is inactive
-    data = LatentFactorData({"settings": {"shared_min_r2": 0.02}},
-                            factors=pd.DataFrame({"LF1": rng.normal(size=20)}, index=samples),
-                            weights={"tx": pd.DataFrame({"LF1": w}, index=tx_ids),
-                                     "mx": pd.DataFrame({"LF1": w_mx}, index=mx_ids)},
-                            variance=pd.DataFrame({"tx": [0.3], "mx": [0.001]}, index=["LF1"]))
-    assert fac.active_views(data) == {"LF1": ["tx"]}
-    pairs = pd.DataFrame({"entity_id": ["kegg_module::M1"] * 15 + ["kegg_module::M2"] * 15 + ["kegg_module::M3"] * 15,
-                          "feature_id": list(tx_ids[:15]) + list(tx_ids[100:115]) + list(mx_ids[:15])})
-    tab = fac.factor_set_tests(data, {"term": pairs}, 3, joint=True)
-    assert set(tab["dtype"]) == {"tx"}                  # not tested where the factor is inactive, no joint test
-    tab = tab.set_index("entity_id")
-    assert tab.at["kegg_module::M1", "direction"] == "Up" and tab.at["kegg_module::M1", "padj"] < 1e-4
-    assert tab.at["kegg_module::M2", "p"] > 0.01
-    data.variance.loc["LF1", "tx"] = 0.01               # active nowhere: the data type where it explains most
-    assert fac.active_views(data) == {"LF1": ["tx"]}
+    assert set(r2["term"]) == {"design (all model terms)", "trt", "block"}

@@ -236,9 +236,11 @@ def test_obsolete_heatmap_keys_only_warn(tmp_path, caplog):
                     "raw_data_path": str(tmp_path), "link_table": str(tmp_path / "lt.csv")}}))
     (cfg / "data_processing.yml").write_text(yaml.safe_dump({"datasets": {"tx": {"dataset_dir": "transcriptomics"}}}))
     (cfg / "analysis.yml").write_text(yaml.safe_dump({"analysis": {
-        "replicate_pairing": "paired", "pathway_enrichment": {"alpha": 0.05, "top_n": 75, "max_term_fraction": 0.25}}}))
+        "replicate_pairing": "paired", "pathway_enrichment": {"alpha": 0.05, "top_n": 75, "max_term_fraction": 0.25,
+                                                              "min_features_per_group": 2}}}))
     with caplog.at_level(logging.WARNING):
         objs.Project(config_dir=str(cfg))
     warned = " ".join(r.getMessage() for r in caplog.records if r.levelno == logging.WARNING)
     assert "analysis.pathway_enrichment.alpha" in warned and "analysis.pathway_enrichment.top_n" in warned
-    assert "max_term_fraction" not in warned
+    assert "analysis.pathway_enrichment.min_features_per_group" in warned     # of the removed term-in-group test
+    assert "analysis.pathway_enrichment.max_term_fraction" not in warned       # still used

@@ -3,13 +3,15 @@
 Design: 6 organisms x 4 replicates, organisms nested in 2 lineages; 8 groups of 25 features
 (tx and mx mixed) sharing a latent profile. Planted signals:
 * group_1 is strongly up in organism o0 (feature- and group-level association);
-* KEGG module M00001 is carried by 12 features of group_1 plus 2 elsewhere (enrichment);
-* M00099 is spread at random (no enrichment).
+* KEGG module M00001 is carried by 12 features of group_1 plus 2 elsewhere (coherent, concentrated);
+* M00099 is spread at random (not coherent, spread over the groups).
 MS redundancy: mx_013_hilic_pos and mx_014_hilic_pos share a compound key (the first has the
 better library score); mx_008_hilic_pos is the [M+Na]+ adduct of mx_009_hilic_pos (same RT,
 m/z + 21.98194, near-identical profile).
 Not selected: tx_extra0..4 are integrated and tested but were not selected for grouping, so they
 have z-scores and test results but no group or network position.
+Raw data: raw_data.csv holds RAW_EXTRA more features per data type than the integrated data (the
+features the data-processing filters removed).
 Context (display only):
 * molecular network: mx_003 (group_1) - mx_203 - mx_204 form one family (MF1), mx_103 - mx_104 another
   (MF2); an edge to mx_999_hilic_pos (not in the data) is dropped;
@@ -27,6 +29,7 @@ import pandas as pd
 
 ORGS = [f"o{i}" for i in range(6)]
 REPS = 4
+RAW_EXTRA = {"tx": 7, "mx": 3}   # features in raw_data.csv that the data-processing filters removed
 
 
 def make_run(root: str, method: str = "hierarchical_clustering", seed: int = 0, unnamed_index: bool = True,
@@ -83,6 +86,9 @@ def make_run(root: str, method: str = "hierarchical_clustering", seed: int = 0, 
             sub = pd.concat([sub, extra])
             extra_log = extra.set_axis([f"tx_{i}" for i in extra.index])
         sub.to_csv(os.path.join(proc, ddir, "outlier_filtered_data.csv"))
+        dropped = pd.DataFrame(0.0, columns=samples, index=pd.Index([f"filtered{i}" for i in range(RAW_EXTRA[ds])],
+                                                                    name=idcol))
+        pd.concat([sub, dropped]).to_csv(os.path.join(proc, ddir, "raw_data.csv"))   # features the filters removed
         sub.to_csv(os.path.join(proc, ddir, "log_data.csv"))
         detected = (sub > 6.5).astype(int) if ds == "mx" else pd.DataFrame(1, index=sub.index, columns=sub.columns)
         detected.to_csv(os.path.join(proc, ddir, "detected_mask.csv"))
