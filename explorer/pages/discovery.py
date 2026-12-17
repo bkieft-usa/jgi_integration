@@ -31,12 +31,12 @@ def layout(b, params):
                                       else None)
     current = [{"label": b.option_label(bait), "value": bait}] if bait else []
     return html.Div([
-        ui.page_header("Discover Relationships",
+        ui.page_header("Find co-varying features using a feature or group as bait",
                        "Pick a bait: a Knowledge Group of any annotation type (pathway, module, reaction, KO, EC, "
                        "compound class, ...), a Data Group, or a single feature. Every integrated feature, of every "
                        "data type and whether or not it is grouped, is ranked by how closely its profile across "
-                       "samples follows the bait's (Pearson r with the bait's profile; for a Knowledge Group or Data "
-                       "Group, the eigengene of its members). Unannotated features near the top are candidates for the "
+                       "samples follows the bait's (Pearson correlation, rho, with the bait's profile; for a Knowledge "
+                       "Group or Data Group, the eigengene of its members). Unannotated features near the top are candidates for the "
                        "bait's process. Nothing is tested: for a Knowledge Group or Data Group, the yardstick shows how "
                        "closely its own members follow it."),
         html.Div([
@@ -56,7 +56,7 @@ def layout(b, params):
                                                 params.get("dtype", "all"))),
             ui.labeled("Plot by", ui.dropdown("dc-var", _plot_options(b), params.get("var") or _default_var(b),
                                               style={"minWidth": "180px"})),
-            dbc.Switch(id="dc-abs", label="Include anti-correlated features (rank by |r|)",
+            dbc.Switch(id="dc-abs", label="Include anti-correlated features (rank by |rho|)",
                        value=params.get("abs") == "1", className="mb-1 small"),
         ], className="controls"),
         html.Div(id="dc-body"),
@@ -77,7 +77,7 @@ def _default_var(b):
 
 def _yardstick(bait, yard, absolute) -> list:
     """Stat tiles on how far a term's or group's own members follow it."""
-    what = "|r|" if absolute else "r"
+    what = "|rho|" if absolute else "rho"
     if bait.kind == "feature":
         return [ui.stat("Bait", "one feature", "its own z-profile")]
     tiles = [ui.stat("Members in the integrated data", f"{len(bait.members):,}",
@@ -158,6 +158,9 @@ def _table(b, bait, cand: pd.DataFrame) -> pd.DataFrame:
     out["bait_links"] = b.context_links(ids, _anchors(b, bait)).to_numpy()
     out["annotated_context"] = b.annotated_context(ids).to_numpy()
     out["context"] = [CONTEXT_CELL.get(b.context_kind(i), "") for i in ids]
+    # rows the plot already draws (the bait, the top candidates) cannot be added to it
+    drawn = set(cand["feature_id"].head(N_OVERLAY)) | {bait.key}
+    out["addable"] = ~ids.isin(drawn).to_numpy()
     return out
 
 
@@ -248,7 +251,7 @@ def register(app, b):
         if bait is None:
             return ui.note("None of this bait's features is in the integrated data (they were filtered as "
                            "low-variance), so it has no profile to rank against.")
-        what = "|r|" if absolute else "r"
+        what = "|rho|" if absolute else "rho"
         cand = _candidates(b, bait, ranking, show, dtype)
         score = cand["r"].abs() if absolute else cand["r"]
         bar = yard["median"] if yard is not None and np.isfinite(yard["median"]) else np.nan
@@ -269,7 +272,7 @@ def register(app, b):
         table = _table(b, bait, cand)
         ctx_front, ctx_rest = _context_columns(b, table)
         cols = ctx_front + [("feature_id", None, None, 220), ("dtype", None, None, 60), ("display_name", "name"),
-                ("r", "r", "num", 70), ("rank", "rank", "int", 70), ("percentile", "percentile", "num", 100),
+                ("r", "rho", "num", 70), ("rank", "rank", "int", 70), ("percentile", "percentile", "num", 100),
                 ("group", "Data Group", None, 120), ("n_terms", "annotations", "int", 110)]
         if show == "all" and bait.kind != "feature":
             cols.append(("member", f"{ui.KIND_LABEL[bait.kind]} member", None, 180))
@@ -278,7 +281,7 @@ def register(app, b):
         if "adduct_of" in table and (table["adduct_of"].fillna("") != "").any():
             cols.append(("adduct_of", "likely adduct/isotope of", None, 190))
         cols += ctx_rest
-        explain = (f"r: Pearson correlation with the bait's profile across "
+        explain = (f"rho: Pearson correlation with the bait's profile across "
                    f"{'samples' if b.z.shape[1] > 1 else 'columns'} (integrated z-scores). Rank and percentile are "
                    "among all integrated features. " +
                    ("Context links: bait features that are molecular-network neighbours (spectral similarity) or "
@@ -292,11 +295,12 @@ def register(app, b):
                 dbc.Col(html.Div([html.Div(explain, className="small text-secondary mb-1"),
                                   ui.grid("dc-grid", table, cols, height=520, row_id="feature_id",
                                           export_name=f"covarying_{bait.key.replace('::', '_')}",
-                                          select_header=ADD_HEADER)]), lg=7),
+                                          select_header=ADD_HEADER, selectable="addable")]), lg=7),
                 dbc.Col(ui.card(f"The bait's profile and the top {n_overlay} candidates",
                                 ui.graph("dc-profiles", 460),
                                 subtitle=f"Tick “{ADD_HEADER}” in the table to draw more features, in grey "
-                                         f"(up to {MAX_ADDED}; the top {n_overlay} are already drawn)."), lg=5),
+                                         f"(up to {MAX_ADDED}; the top {n_overlay} are already drawn, so their "
+                                         "boxes are greyed out)."), lg=5),
             ]),
         ])
 
@@ -306,7 +310,7 @@ def register(app, b):
                   State("dc-abs", "value"), State("theme", "data"), prevent_initial_call=True)
     def open_context(cell, value, absolute, theme):
         """'view network' / 'view locus': the candidate's molecular family or genome neighbourhood, bait
-        features highlighted and every feature's r with the bait."""
+        features highlighted and every feature's rho with the bait."""
         if not cell or cell.get("colId") != "context" or not cell.get("value"):
             return no_update, no_update, no_update
         fid = cell.get("rowId")

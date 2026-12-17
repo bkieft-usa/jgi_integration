@@ -1,6 +1,7 @@
-"""Knowledge Groups: look up a pathway / KO / EC / COG / compound class and see its project statistics; with
-none picked, the coherence leaderboard (do a Knowledge Group's features move together?). Whether its grouped
-features are concentrated in one Data Group, the enrichment test, is on the Data Groups tab."""
+"""Knowledge Groups, in three subtabs: every Knowledge Group and annotation type (Group Table), one Knowledge
+Group's project statistics (Group Highlight), and the coherence leaderboard (do a Knowledge Group's features move
+together?). Whether its grouped features are concentrated in one Data Group, the enrichment test, is on the Data
+Groups tab."""
 from __future__ import annotations
 
 from urllib.parse import parse_qs
@@ -31,21 +32,26 @@ def _browse_options(b):
     return shared + [{"label": a["label"], "value": a["key"]} for a in b.ann_types]
 
 
-SUBTABS = ("table", "coherence")
+SUBTABS = ("table", "highlight", "coherence")
+
 
 def layout(b, params):
     term = params.get("term")
     opts = [{"label": b.term_label(term, 120), "value": term}] if term else []
     table = [
         html.Div([
-            ui.labeled("Knowledge Group", ui.dropdown("tm-pick", opts, term, placeholder="Search Knowledge Groups…",
-                                                      clearable=True, searchable=True,
-                                                      style={"minWidth": "520px"})),
-            ui.labeled("Browse by annotation type", ui.dropdown(
+            ui.labeled("Annotation type", ui.dropdown(
                 "tm-browse", _browse_options(b), params.get("browse"), clearable=True,
-                placeholder="(optional) list Knowledge Groups of one type", style={"minWidth": "320px"})),
+                placeholder="All annotation types", style={"minWidth": "320px"})),
             ui.spanning_switch("tm-spanning", b, "Only Knowledge Groups spanning data types"),
         ], className="controls"),
+        html.Div(id="tm-table"),
+        html.Div(_annotation_types_card(), className="mt-3"),
+    ]
+    highlight = [
+        html.Div(ui.labeled("Knowledge Group", ui.dropdown(
+            "tm-pick", opts, term, placeholder="Scroll or type to search Knowledge Groups…", clearable=True,
+            searchable=True, style={"minWidth": "520px"})), className="controls"),
         html.Div(id="tm-body"),
     ]
     leaderboard = [
@@ -55,40 +61,49 @@ def layout(b, params):
     ]
     return html.Div([
         ui.page_header("Knowledge Groups",
-                       "Annotation Table: what each annotation type covers; type a pathway, module, reaction, KO, EC "
-                       "number, COG, or compound class, or browse one annotation type, to see whether a Knowledge "
-                       "Group's features move together (the coherence test), how they split across Data Groups, "
-                       "whether it changes across your metadata, and which features carry it. Browse \"Shared across "
-                       "data types\" to list the Knowledge Groups that link features of different omic layers through "
-                       "shared IDs (e.g. a KEGG reaction with both its enzyme's transcripts and its metabolites). "
-                       "Coherence Leaderboard: the Knowledge Groups whose features move together more than random "
-                       "features. Whether a Knowledge Group's grouped features are concentrated in one Data Group is a "
-                       "different test, the enrichment test, on the Data Groups tab."),
-        ui.subtabs("tm-subtabs", [("table", "Annotation Table", table),
+                       "Group Table: every Knowledge Group (pathway, module, reaction, KO, EC number, COG, compound "
+                       "class, ...) with its features per data type, coherence test, and enrichment test, and what "
+                       "each annotation type covers. Pick \"Shared across data types\" to list the Knowledge Groups "
+                       "that link features of different omic layers through shared IDs (e.g. a KEGG reaction with "
+                       "both its enzyme's transcripts and its metabolites). Group Highlight: one Knowledge Group: "
+                       "whether its features move together (the coherence test), how they split across Data Groups, "
+                       "whether it changes across your metadata, and which features carry it; clicking a Knowledge "
+                       "Group anywhere opens it here. Coherence Leaderboard: the Knowledge Groups whose features "
+                       "move together more than random features. Whether a Knowledge Group's grouped features are "
+                       "concentrated in one Data Group is a different test, the enrichment test, on the Data Groups "
+                       "tab."),
+        ui.subtabs("tm-subtabs", [("table", "Group Table", table), ("highlight", "Group Highlight", highlight),
                                   ("coherence", "Coherence Leaderboard", leaderboard)],
-                   ui.subtab_for(params, SUBTABS, {"term": "table", "browse": "table"}, otherwise="table")),
+                   ui.subtab_for(params, SUBTABS, {"term": "highlight", "browse": "table"}, otherwise="table")),
     ])
 
 
-def _browse(b, browse, spanning=False, fdr=0.05):
-    """All terms of one annotation type, or (``SHARED``) every term with features of more than one data type;
-    ``spanning`` keeps only the latter in either case. ``co-varies``: coherence padj < ``fdr``; ``enriched_in``:
-    the Data Group the enrichment test places it in at ``fdr``."""
+def kg_table_rows(b, browse=None, spanning=False, fdr=0.05):
+    """The Group Table's Knowledge Groups: every one, those of one annotation type (``browse``), or (``SHARED``)
+    those with features of more than one data type; ``spanning`` keeps only the latter in any case.
+    ``co-varies``: coherence padj < ``fdr``; ``enriched_in``: the Data Group the enrichment test places it in."""
     t = b.terms.reset_index()
     if browse == SHARED or spanning:
         t = t[t["n_dtypes"] > 1]
-    if browse == SHARED:
-        title = f"{len(t):,} Knowledge Groups shared across data types"
-    else:
+    if browse and browse != SHARED:
         t = t[t["ann_type"] == browse]
-        title = f"{len(t):,} {b.ann_label.get(browse, browse)} Knowledge Groups" + \
-            (" spanning data types" if spanning else "")
     t = t.assign(annotation=t["ann_type"].map(b.ann_label)).sort_values(["n_dtypes", "n_features"], ascending=False)
     t["co-varies"] = t["coherence_padj"].map(lambda q: "" if pd.isna(q) else ("yes" if q < fdr else "no"))
     t["enriched_in"] = kt.enriched_in(t, fdr)
+    return t
+
+
+def _kg_table(b, browse=None, spanning=False, fdr=0.05):
+    """The Group Table card: the Knowledge Groups of ``kg_table_rows``; a click opens one in Group Highlight."""
+    t = kg_table_rows(b, browse, spanning, fdr)
+    if browse == SHARED:
+        title = f"{len(t):,} Knowledge Groups shared across data types"
+    else:
+        title = (f"{len(t):,} {b.ann_label.get(browse, browse)} Knowledge Groups" if browse else
+                 f"{len(t):,} Knowledge Groups") + (" spanning data types" if spanning else "")
     cols = [("entity_id", "Knowledge Group", None, 160)] + \
-        ([("annotation", "type", None, 170)] if browse == SHARED else []) + \
-        [("term_name", "name"), ("n_features", "features", "int", 100)] + b.composition_columns() + \
+        ([("annotation", "type", None, 170)] if not browse or browse == SHARED else []) + \
+        [("term_name", "name", None, 260), ("n_features", "features", "int", 100)] + b.composition_columns() + \
         [("n_dtypes", "data types", "int", 100), ("coherence", "coherence", "num", 100),
          ("coherence_padj", "coherence padj", "p", 120), ("co-varies", "co-varies", None, 100),
          ("n_grouped", "grouped", "int", 100), ("enriched_in", "enriched in", None, 140),
@@ -100,9 +115,11 @@ def _browse(b, browse, spanning=False, fdr=0.05):
                f"{fdr} (blank: too few features). Grouped: its features in a Data Group. Enriched in: the Data "
                "Group where the enrichment test, a different question answered on the Data Groups tab, finds its "
                f"grouped features concentrated (enrichment padj < {fdr}). Strongest design response: the "
-               "comparison with the smallest padj of its competitive set test.")
+               "comparison with the smallest padj of its competitive set test. Click a Knowledge Group to open it in "
+               "Group Highlight.")
+    name = f"knowledge_groups_{browse.strip('_')}" if browse else "knowledge_groups"
     return ui.card(title, [html.Div(caption, className="small text-secondary mb-1"),
-                           ui.grid("tm-browse-grid", t, cols, height=560, export_name=f"terms_{browse.strip('_')}")])
+                           ui.grid("tm-table-grid", t, cols, height=560, export_name=name, pin=1)])
 
 
 def annotation_types(b, fdr: float) -> pd.DataFrame:
@@ -136,7 +153,7 @@ def _annotation_types_card():
                  "(coherence test), and how many have their grouped features concentrated in one Data Group "
                  "(enrichment test, Data Groups tab), both at the sidebar FDR. Knowledge Groups with identical "
                  "features count once, and large Knowledge Groups pass the coherence test more easily than small "
-                 "ones: the chart by size on the Coherence Leaderboard tab splits the share. Click a row to see where "
+                 "ones: the chart by size on the Coherence Leaderboard splits the share. Click a row to see where "
                  "that type's features fall.", className="small text-secondary mb-2"),
         html.Div(id="tm-anntypes"),
         html.Div(id="tm-anntype-panel", className="mt-3", children=ui.note(
@@ -265,29 +282,22 @@ def _enrichment_line(b, r, fdr: float):
 
 
 def register(app, b):
-    @app.callback(Output("tm-pick", "value"), Output("tm-pick", "options"), Output("tm-pick", "placeholder"),
-                  Input("url", "search"), Input("tm-pick", "search_value"), Input("tm-browse", "value"),
-                  Input("tm-spanning", "value"), State("tm-pick", "value"), State("url", "pathname"))
-    def options(search, query, browse, spanning, current, pathname):
-        """The picker shows the Knowledge Group the URL opens (a leaderboard dot or a link on this page changes only
-        the URL). Value and options go out together: the dropdown drops a value its options lack."""
+    @app.callback(Output("tm-pick", "value"), Output("tm-pick", "options"), Input("url", "search"),
+                  Input("tm-pick", "search_value"), State("tm-pick", "value"), State("url", "pathname"))
+    def options(search, query, current, pathname):
+        """The picker shows the Knowledge Group the URL opens (a click anywhere changes only the URL); it searches
+        every Knowledge Group. Value and options go out together: the dropdown drops a value its options lack."""
         if pathname != "/terms":
-            return no_update, no_update, no_update
+            return no_update, no_update
         value = no_update
         if ui.trigger() in (None, "url"):
             value = current = _selected(search)
-        spanning = bool(spanning) or browse == SHARED
-        browse = None if browse == SHARED else browse
-        which = "Knowledge Groups spanning data types" if spanning else "Knowledge Groups"
-        placeholder = f"Scroll or type to search {b.ann_label.get(browse, browse)} {which}…" if browse \
-            else f"Scroll or type to search {which}…"
         if query:
             opts = [{"label": o["label"], "value": o["value"].split(":", 1)[1]}
-                    for o in b.search(query, kinds=["term"], limit=300, ann_type=browse, spanning=spanning)]
-        else:  # a browsed type lists all its terms; otherwise the most common terms of every type
-            opts = b.default_options(["term"], ann_type=browse, limit=10_000 if browse else b.DEFAULT_LIMIT,
-                                     strip_kind=True, spanning=spanning)
-        return value, b.with_current(opts, current), placeholder
+                    for o in b.search(query, kinds=["term"], limit=300)]
+        else:   # the most common Knowledge Groups of every type
+            opts = b.default_options(["term"], limit=b.DEFAULT_LIMIT, strip_kind=True)
+        return value, b.with_current(opts, current)
 
     @app.callback(Output("url", "href", allow_duplicate=True), Input("tm-pick", "value"), State("url", "search"),
                   prevent_initial_call=True)
@@ -296,19 +306,18 @@ def register(app, b):
             return no_update
         return ui.href("/terms", term=value)
 
-    @app.callback(Output("tm-body", "children"), Input("url", "search"), Input("tm-browse", "value"),
-                  Input("tm-spanning", "value"), Input("filters", "data"))
-    def body(search, browse, spanning, filters):
+    @app.callback(Output("tm-table", "children"), Input("tm-browse", "value"), Input("tm-spanning", "value"),
+                  Input("filters", "data"))
+    def kg_table(browse, spanning, filters):
+        return _kg_table(b, browse, bool(spanning), (filters or {}).get("fdr", b.fdr))
+
+    @app.callback(Output("tm-body", "children"), Input("url", "search"), Input("filters", "data"))
+    def body(search, filters):
         term = _selected(search)
         fdr = (filters or {}).get("fdr", b.fdr)
-        if browse and not term:
-            return _browse(b, browse, bool(spanning), fdr)
-        if term and ui.trigger() == "tm-spanning":      # the switch only filters the term lists
-            return no_update
         if not term or term not in b.terms.index:
-            return html.Div([ui.note("Search for a Knowledge Group above, or pick an annotation type to browse its "
-                                     "Knowledge Groups."),
-                             _annotation_types_card()])
+            return ui.note("Pick a Knowledge Group above, or click one in the Group Table or the Coherence "
+                           "Leaderboard.")
         r = b.terms.loc[term]
         members = b.term_members(term)
         held = members.loc[members["group"].notna() & ~members["is_noise"].fillna(False).astype(bool), "group"]
@@ -346,13 +355,13 @@ def register(app, b):
     @app.callback(Output("tm-subtabs", "active_tab"), Input("url", "search"), Input("tm-browse", "value"),
                   State("url", "pathname"))
     def subtab(search, browse, pathname):
-        """A Knowledge Group opened from anywhere (a leaderboard dot, a link), or an annotation type picked to browse
-        (e.g. a bar of the chart by size), shows in the Annotation Table."""
+        """A Knowledge Group opened from anywhere (a table row, a leaderboard dot, a link) shows in Group Highlight;
+        an annotation type picked (e.g. a bar of the chart by size) shows its Knowledge Groups in the Group Table."""
         if pathname != "/terms":
             return no_update
         if ui.trigger() == "tm-browse":
             return "table" if browse else no_update
-        return ui.subtab_for(search, SUBTABS, {"term": "table", "browse": "table"})
+        return ui.subtab_for(search, SUBTABS, {"term": "highlight", "browse": "table"})
 
     @app.callback(Output("tm-leaderboard", "children"), Input("filters", "data"), Input("tm-lb-spanning", "value"),
                   Input("theme", "data"))

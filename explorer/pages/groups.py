@@ -1,5 +1,6 @@
-"""Data-driven groupings: the full feature network, then zoom into one group's biology; with none picked, the
-enrichment leaderboard (Knowledge Groups whose grouped features are concentrated in one Data Group)."""
+"""Data-driven groupings, in four subtabs: the feature network (Groups Visualization), every Data Group (Group
+Table), one Data Group's biology (Group Highlight), and the enrichment leaderboard (Knowledge Groups whose grouped
+features are concentrated in one Data Group)."""
 from __future__ import annotations
 
 from urllib.parse import parse_qs
@@ -78,16 +79,13 @@ def layout(b, params):
     viz = [
         html.Div([
             ui.labeled("View", ui.dropdown("gr-view", views, "network", style={"minWidth": "280px"})),
-            ui.labeled("Color", ui.dropdown("gr-color", _color_options(b), "group", style={"minWidth": "240px"})),
+            ui.labeled("Color", ui.dropdown("gr-color", _color_options(b), "dtype", style={"minWidth": "240px"})),
             html.Div(ui.labeled("Data Groups to color", ui.dropdown(
                 "gr-color-groups", _group_options(b, False, []), [], multi=True, clearable=True, searchable=True,
                 placeholder="pick one or more Data Groups…", style={"minWidth": "300px"})),
                 id="gr-color-groups-wrap", style={"display": "none"}),
-            html.Div([
-                dbc.Switch(id="gr-edges", label="Show edges", className="mb-1 small",
-                           value=b.network_kind == "real" or len(b.drawn_edges) <= 5000),
-                ui.spanning_switch("gr-spanning", b, "Only Data Groups spanning data types"),
-            ]),
+            dbc.Switch(id="gr-edges", label="Show edges", className="mb-1 small",
+                       value=b.network_kind == "real" or len(b.drawn_edges) <= 5000),
             # the value never depends on the URL's Data Group, so the session's remembered value is restored (the
             # dropdown keeps only values among its options, here the default list); the opened Data Group is added
             # by a callback (``highlight``)
@@ -101,11 +99,19 @@ def layout(b, params):
                                     html.Div(ui.graph("gr-native", 640), id="gr-native-wrap", style={"display": "none"}),
                                     html.Div(id="gr-map-note", className="small text-secondary mt-1")]),
         html.Div(id="gr-highlight-summary"),
-        dbc.Row([
-            dbc.Col(html.Div(id="gr-summary"), lg=7),
-            dbc.Col(ui.card("Data Group sizes", ui.graph("gr-sizes", 260),
-                            "Number of features in each Data Group."), lg=5),
-        ]),
+    ]
+    table = [
+        html.Div(ui.spanning_switch("gr-spanning", b, "Only Data Groups spanning data types"), className="controls"),
+        html.Div(id="gr-table"),
+        dbc.Row(dbc.Col(ui.card("Data Group sizes", ui.graph("gr-sizes", 260),
+                                "Number of features in each Data Group."), lg=6)),
+    ]
+    group = params.get("group") if params.get("group") in b.groups.index else None
+    highlight = [
+        html.Div(ui.labeled("Data Group", ui.dropdown(
+            "gr-pick", _group_options(b, False, [group] if group else []), group, clearable=True, searchable=True,
+            placeholder="Search Data Groups…", style={"minWidth": "360px"})), className="controls"),
+        html.Div(id="gr-summary"),
         html.Div(id="gr-detail"),
     ]
     leaderboard = [
@@ -114,21 +120,23 @@ def layout(b, params):
     ]
     return html.Div([
         ui.page_header("Data Groups",
-                       "Groups Visualization: every grouped feature and how it relates to the others. Highlight Data "
-                       "Groups, Knowledge Groups, or features to see where they fall, then click a feature or a row "
-                       "to open its Data Group: abundance profile, annotations, and members (including unannotated "
-                       "ones). An opened Data Group joins the highlights; remove it there to turn it off. Enrichment "
-                       "Leaderboard: the Knowledge Groups whose grouped features are concentrated in one Data Group. "
-                       "Whether a Knowledge Group's features move together is a different test, the coherence test, "
-                       "on the Knowledge Groups tab."),
-        ui.subtabs("gr-subtabs", [("viz", "Groups Visualization", viz),
+                       "Groups Visualization: every grouped feature and how it relates to the others; highlight Data "
+                       "Groups, Knowledge Groups, or features to see where they fall. Group Table: every Data Group "
+                       "with its size, data types, annotation, coherence, and strongest design response. Group "
+                       "Highlight: one Data Group's abundance profile, annotations, and members (including "
+                       "unannotated ones); clicking a Data Group anywhere opens it here, and it joins the "
+                       "highlights. Enrichment Leaderboard: the Knowledge Groups whose grouped features are "
+                       "concentrated in one Data Group. Whether a Knowledge Group's features move together is a "
+                       "different test, the coherence test, on the Knowledge Groups tab."),
+        ui.subtabs("gr-subtabs", [("viz", "Groups Visualization", viz), ("table", "Group Table", table),
+                                  ("highlight", "Group Highlight", highlight),
                                   ("enrichment", "Enrichment Leaderboard", leaderboard)],
-                   ui.subtab_for(params, SUBTABS, {"group": "viz"}, otherwise="viz")),
+                   ui.subtab_for(params, SUBTABS, {"group": "highlight"}, otherwise="viz")),
     ])
 
 
 HL_KINDS = ["group", "term", "feature"]
-SUBTABS = ("viz", "enrichment")
+SUBTABS = ("viz", "table", "highlight", "enrichment")
 OPEN = "open"    # highlight value kind of the opened Data Group (``open:<id>``): replaced when another is opened
 
 
@@ -266,6 +274,39 @@ def _enrichment_leaderboard(b, fdr: float, spanning: bool, theme):
                 export_name="knowledge_group_enrichment")], kt.ENRICHMENT_TEST)
 
 
+def group_table_rows(b, spanning: bool, fdr: float) -> pd.DataFrame:
+    """Every Data Group (largest first; ``spanning``: with features of more than one data type) and what the
+    Group Table shows of it: its strongest design response, and the Knowledge Groups enriched in it at ``fdr``."""
+    g = _groups_shown(b, spanning).reset_index()
+    enriched = (b.terms.loc[b.terms["enrichment_padj"] < fdr, "enrichment_group"].value_counts()
+                if "enrichment_padj" in b.terms else pd.Series(dtype=int))
+    g["n_enriched"] = g["group"].map(enriched).fillna(0).astype(int)
+    g["response"] = [f"{v} · {contrast_label(c)}" if isinstance(v, str) else ""
+                     for v, c in zip(g["best_variable"], g["best_contrast"])]
+    return g
+
+
+def _group_table(b, spanning: bool, fdr: float):
+    """The Group Table card: every Data Group, one row each; a click opens it in Group Highlight."""
+    g = group_table_rows(b, spanning, fdr)
+    title = f"{len(g):,} Data Groups" + (" spanning data types" if spanning else "")
+    if g.empty:
+        return ui.card(title, ui.note("No Data Group spans data types." if spanning else "This run has no Data "
+                                                                                      "Groups."))
+    caption = ("Features per data type (sort by one to find the Data Groups richest in it); annotated: the share of "
+               "members with an annotation of any type; coherence: the mean correlation between members (descriptive); "
+               "strongest design response: the comparison with the smallest padj of the Data Group's self-contained "
+               f"set test; enriched Knowledge Groups: those whose grouped features the enrichment test places here "
+               f"(padj < {fdr}). Click a Data Group to open it in Group Highlight.")
+    cols = ([("group", "Data Group", None, 135), ("size", "features", "int", 90)] + b.composition_columns() +
+            [("n_dtypes", "data types", "int", 90), ("frac_annotated", "annotated", "pct", 100),
+             ("coherence", "coherence", "num", 100), ("response", "strongest design response", "wrap"),
+             ("best_padj", "set test padj", "p", 100), ("n_enriched", "enriched Knowledge Groups", "int", 120)])
+    return ui.card(title, [html.Div(caption, className="small text-secondary mb-1"),
+                           ui.grid("gr-table-grid", g, cols, height=min(560, 120 + 42 * len(g)),
+                                   export_name="data_groups")])
+
+
 def _groups_shown(b, spanning: bool):
     """The non-noise groups, largest first; ``spanning`` keeps those with features of more than one data type."""
     g = b.groups[~b.groups["is_noise"]].sort_values("size", ascending=False)
@@ -301,11 +342,6 @@ def register(app, b):
         opts = b.search(query, kinds=HL_KINDS, limit=300) if query else b.default_options(HL_KINDS)
         return (no_update if values is None else values), _hl_options(b, opts, current if values is None else values)
 
-    @app.callback(Output("gr-color-groups", "options"), Input("gr-spanning", "value"),
-                  State("gr-color-groups", "value"))
-    def group_options(spanning, chosen):
-        return _group_options(b, bool(spanning), chosen)
-
     @app.callback(Output("gr-color-groups-wrap", "style"), Input("gr-color", "value"))
     def show_group_picker(color):
         return {} if color == "chosen" else {"display": "none"}
@@ -328,7 +364,7 @@ def register(app, b):
         if not (filters or {}).get("include_noise"):
             f = f[~f["is_noise"].fillna(False).astype(bool)]
         sets = _highlight_sets(b, hl)
-        color = color or "group"
+        color = color or "dtype"
         fig = fg.network_figure(f, b.drawn_edges if show_edges else b.drawn_edges.iloc[:0], theme,
                                 color if color in ("dtype", "annotation") else "group",
                                 _colored_groups(b, color, chosen), sets)
@@ -380,27 +416,37 @@ def register(app, b):
         g = cd if isinstance(cd, str) else (cd[3] if isinstance(cd, list) and len(cd) > 3 else None)
         return ui.href("/groups", group=g) if g else no_update
 
-    # ---- selected group -------------------------------------------------------------------
+    @app.callback(Output("gr-table", "children"), Input("gr-spanning", "value"), Input("filters", "data"))
+    def group_table(spanning, filters):
+        return _group_table(b, bool(spanning), (filters or {}).get("fdr", b.fdr))
+
+    @app.callback(Output("gr-pick", "value"), Output("gr-pick", "options"), Input("url", "search"),
+                  State("url", "pathname"))
+    def pick_sync(search, pathname):
+        """The picker shows the Data Group the URL opens (a click anywhere changes only the URL). Value and
+        options go out together: the dropdown drops a value its options lack."""
+        if pathname != "/groups":
+            return no_update, no_update
+        g = _selected(search)
+        g = g if g in b.groups.index else None
+        return g, _group_options(b, False, [g] if g else [])
+
+    @app.callback(Output("url", "href", allow_duplicate=True), Input("gr-pick", "value"), State("url", "search"),
+                  State("url", "pathname"), prevent_initial_call=True)
+    def pick(value, search, pathname):
+        if pathname != "/groups" or not value or value == _selected(search):
+            return no_update
+        return ui.href("/groups", group=value)
+
+    # ---- the opened Data Group ------------------------------------------------------------------
     @app.callback(Output("gr-summary", "children"), Output("gr-detail", "children"), Input("url", "search"),
-                  Input("gr-spanning", "value"), State("filters", "data"))
-    def detail(search, spanning, filters):
+                  State("filters", "data"))
+    def detail(search, filters):
         g = _selected(search)
         params = {k: v[0] for k, v in parse_qs((search or "").lstrip("?")).items()}
         if not g or g not in b.groups.index:
-            shown = _groups_shown(b, bool(spanning))
-            hint = ui.card("No Data Group selected", html.Div([
-                html.P("Click a feature in the network, a leaf of the clustering tree, or a row below. You can also "
-                       "search for a Data Group in the top bar. Sort by a data type's column to find the Data "
-                       "Groups richest in it.", className="small"),
-                ui.grid("gr-top", shown.reset_index().head(500),
-                        [("group", "Data Group", None, 130), ("size", "features", "int", 90)] + b.composition_columns() +
-                        [("n_dtypes", "data types", "int", 100), ("frac_annotated", "annotated", "num", 100),
-                         ("coherence", "coherence", "num", 100)],
-                        height=300, export_name="groups"),
-            ]))
-            return hint, None
-        if ui.trigger() == "gr-spanning":     # the switch only filters the list of groups
-            return no_update, no_update
+            return ui.note("Pick a Data Group above, or click one in the network, the Group Table, or the "
+                           "Enrichment Leaderboard."), None
         r = b.groups.loc[g]
         summary = ui.card(html.Div([g, ui.bait_button("group", g)],
                                    className="d-flex align-items-center flex-wrap gap-3"), [
@@ -443,8 +489,9 @@ def register(app, b):
 
     @app.callback(Output("gr-subtabs", "active_tab"), Input("url", "search"), State("url", "pathname"))
     def subtab(search, pathname):
-        """A Data Group opened from anywhere (a leaderboard bar, a link) shows in Groups Visualization."""
-        return ui.subtab_for(search, SUBTABS, {"group": "viz"}) if pathname == "/groups" else no_update
+        """A Data Group opened from anywhere (the network, a table row, a leaderboard bar, a link) shows in Group
+        Highlight."""
+        return ui.subtab_for(search, SUBTABS, {"group": "highlight"}) if pathname == "/groups" else no_update
 
     @app.callback(Output("gr-leaderboard", "children"), Input("filters", "data"), Input("gr-lb-spanning", "value"),
                   Input("theme", "data"))
@@ -497,8 +544,8 @@ def register(app, b):
                    "features in the integrated data, the share of them held here, the other Data Groups holding the "
                    "rest, and those in no Data Group. Enriched here: the enrichment test finds the Knowledge Group's "
                    f"grouped features concentrated in this Data Group (enrichment padj < {fdr}, one test per "
-                   "Knowledge Group over every Data Group; all of them are in the enrichment leaderboard, shown on "
-                   "this tab with no Data Group selected); these come first, then the rest by members here. A broad Knowledge Group can lead by count while holding a small share, so "
+                   "Knowledge Group over every Data Group; all of them are in the Enrichment Leaderboard); these come "
+                   "first, then the rest by members here. A broad Knowledge Group can lead by count while holding a small share, so "
                    "sort by share for the other view. These Knowledge Groups describe some of the members, not the "
                    "Data Group, whose other members may do something else. Whether a Knowledge Group's features "
                    "move together is a different question (the coherence test, on the Knowledge Groups tab), "

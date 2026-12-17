@@ -183,13 +183,16 @@ def _col_def(field: str, header: Optional[str] = None, kind: Optional[str] = Non
 
 
 def grid(grid_id: str, df: pd.DataFrame, columns: List, height: int = 420, export_name: str = "table",
-         row_id: Optional[str] = None, select_header: Optional[str] = None) -> html.Div:
+         row_id: Optional[str] = None, select_header: Optional[str] = None,
+         selectable: Optional[str] = None, pin: int = 0) -> html.Div:
     """Sortable/filterable table. ``columns``: ``field`` or ``(field, header, kind[, width])`` tuples; ``kind``
     is ``p``, ``num``, ``pct``, ``int`` (number formats), ``wrap`` (text that wraps) or None.
     ``row_id``: a column of unique keys (sent with the data, not shown) that ``cellClicked`` reports as
     ``rowId``, so a callback can tell which row was clicked whatever the sort order.
     ``select_header``: adds a first, pinned column of checkboxes with this header; the ticked rows are
     the grid's ``selectedRows`` (kept through sorting and paging; clicking elsewhere in a row does not tick it).
+    ``selectable``: a boolean column (sent, not shown); a row where it is False has its checkbox greyed out.
+    ``pin``: the first ``pin`` columns stay in view when a wide table scrolls sideways.
 
     Clicking a cell in a navigable column (``NAV_COLUMNS``: feature, group, term, factor) opens its page.
     """
@@ -199,14 +202,18 @@ def grid(grid_id: str, df: pd.DataFrame, columns: List, height: int = 420, expor
             defs.append(_col_def(c))
         else:
             defs.append(_col_def(*c))
-    fields = list(dict.fromkeys([d["field"] for d in defs] + ([row_id] if row_id else [])))
+    for d in defs[:pin]:
+        d["pinned"] = "left"
+    fields = list(dict.fromkeys([d["field"] for d in defs] + [f for f in (row_id, selectable) if f]))
     data = df[[f for f in fields if f in df.columns]].replace({np.nan: None}).to_dict("records") if len(df) else []
     extra = {"getRowId": f"params.data.{row_id}"} if row_id else {}
     options = {"pagination": True, "paginationPageSize": 50, "animateRows": False, "tooltipShowDelay": 300,
                "enableCellTextSelection": True}
     if select_header:
-        options.update(rowSelection={"mode": "multiRow", "checkboxes": True, "headerCheckbox": False,
-                                     "enableClickSelection": False},
+        selection = {"mode": "multiRow", "checkboxes": True, "headerCheckbox": False, "enableClickSelection": False}
+        if selectable:
+            selection["isRowSelectable"] = {"function": f"!params.data || params.data.{selectable} !== false"}
+        options.update(rowSelection=selection,
                        selectionColumnDef={"headerName": select_header, "width": 108, "pinned": "left",
                                            "sortable": False, "resizable": False, "suppressHeaderMenuButton": True})
     return html.Div([
@@ -405,7 +412,7 @@ def _molecular_panel(b, fid, highlight, theme, prefix, r, highlight_label) -> ht
         tab = tab.assign(_direct=tab["cosine"].notna()).sort_values(["_direct", "cosine"], ascending=[False, False])
     cols = [("feature_id", None, None, 190), ("display_name", "name"), ("formula", "predicted formula", None, 130),
             ("delta_mz", "Δm/z", "num", 90), ("cosine", "cosine (direct)", "num", 120), ("group", "Data Group", None, 110),
-            ("annotated", None, None, 95), (highlight_label, None, None, 120)] + ([("r", "r", "num", 70)] if r is not None
+            ("annotated", None, None, 95), (highlight_label, None, None, 120)] + ([("r", "rho", "num", 70)] if r is not None
                                                                                   else [])
     legend = _legend(theme, [("highlight", highlight_label), ("data", "other features")],
                      f"ringed = {fid} · hollow = unannotated · Δm/z relative to {fid} · click a node to open it")
@@ -443,7 +450,7 @@ def _locus_panel(b, fid, highlight, theme, prefix, r, highlight_label) -> html.D
             bits.append(f"Data Group: {g.group}" if isinstance(g.group, str) else "not grouped")
             bits.append("annotated" if g.annotated else "unannotated")
             if r is not None and pd.notna(getattr(g, "r", np.nan)):
-                bits.append(f"r with bait: {g.r:.2f}")
+                bits.append(f"rho with bait: {g.r:.2f}")
         else:
             bits.append("not in the analysed data")
         return "<br>".join(bits)
@@ -458,7 +465,7 @@ def _locus_panel(b, fid, highlight, theme, prefix, r, highlight_label) -> html.D
             ("label", "name / product"), ("strand", None, None, 75), ("start", None, "int", 105),
             ("end", None, "int", 105), ("in_data", "in data", None, 85), ("group", "Data Group", None, 110),
             ("annotated", None, None, 95), (highlight_label, None, None, 120)] + \
-        ([("r", "r", "num", 70)] if r is not None else [])
+        ([("r", "rho", "num", 70)] if r is not None else [])
     w = b.genomic_window
     caption = (f"{w} genes either side of {fid} on {focus['seqid']}, from the GFF (every gene, measured or not). "
                "Arrows point along the strand; names come from the annotation tables, else the GFF product.")

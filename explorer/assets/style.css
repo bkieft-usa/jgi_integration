@@ -64,11 +64,11 @@ body {
 .fact-label { color: var(--ink-2); }
 .fact-value { color: var(--ink); font-weight: 600; font-variant-numeric: tabular-nums; text-align: right;
   overflow-wrap: anywhere; }
-.fact-block { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--hairline); }
 .design-terms { margin: 3px 0 2px; padding-left: 8px; border-left: 2px solid var(--hairline);
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: var(--ink); }
 .design-terms div { padding: 1px 0; overflow-wrap: anywhere; }
 .fact-block .fact-label { display: block; margin-top: 4px; }
+.fact-block > .fact-label:first-child { margin-top: 0; }
 .page { flex: 1; min-width: 0; padding: 20px 24px 48px; }
 
 @media (max-width: 900px) {
@@ -158,6 +158,9 @@ html[data-bs-theme="dark"] .form-control { background: var(--surface-1); color: 
 
 /* ---- methods page ---- */
 .methods { max-width: 900px; }
+.methods h3 { margin-top: 40px; padding-bottom: 6px; border-bottom: 2px solid var(--border); font-size: 1.6rem; }
+.methods > :first-child h3, .methods h3:first-child { margin-top: 8px; }
+.methods h4 { margin-top: 26px; font-size: 1.3rem; }
 .methods h5 { margin-top: 22px; }
 .methods h6 { margin-top: 14px; font-weight: 600; }
 .methods table { font-size: 13px; margin: 8px 0 12px; border-collapse: collapse; }

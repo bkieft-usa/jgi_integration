@@ -9,6 +9,12 @@ from explorer.data import MIN_DF_PRIOR, RHO_HIGH, and_list
 from explorer import term_tests as kt
 from tools.explorer_bundle import settests as stt
 
+SHARED_HEAD = """### Shared foundations
+
+Used by every tab: the vocabulary, how to read a result, the data, the model of the design, and how metabolites are
+counted.
+"""
+
 GLOSSARY = """
 #### Glossary
 
@@ -24,23 +30,23 @@ GLOSSARY = """
 | **log2 FC** | The difference between two estimated marginal means on the log2 scale, level minus reference: 1 = twice as abundant, −1 = half. |
 | **limma, moderated t / F** | The standard linear-model method for omics data. Its t (one comparison) and F (several at once) borrow variance information across features (section 2). |
 | **voom** | Precision weights for RNA-seq counts, from the mean-variance trend of log2-CPM values. |
-| **Self-contained / competitive set test** | One test of a whole set of features. Self-contained (limma's fry; Data Groups): does the set respond at all? Competitive (limma's camera; Knowledge Groups): does it respond more than the other features of its data type? (section 3) |
+| **Self-contained / competitive set test** | One test of a whole set of features. Self-contained (limma's fry; Data Groups): does the set respond at all? Competitive (limma's camera; Knowledge Groups): does it respond more than the other features of its data type? (Experimental Design Significance) |
 | **Annotation type** | The database and kind of a feature's label (KEGG pathway, KO, EC, GO term, compound class, ...). A type marked with a data type exists only for that data type. |
 | **Knowledge Group** | All features with one annotation (e.g. every feature in KEGG map00195): prior knowledge, independent of the data. |
 | **Data Group** | Features that the run's grouping method placed together because their abundances co-vary. A feature belongs to at most one; features left out are *noise* (HDBSCAN) or *grey* (WGCNA). |
-| **Compound key** | The structure part of the InChIKey of a metabolite's best library match. Features that share it are one compound and count once (section 7). |
+| **Compound key** | The structure part of the InChIKey of a metabolite's best library match. Features that share it are one compound and count once (section 3). |
 | **log2 abundance / z-score** | A feature's normalized per-sample abundance on the log2 scale, used by every test; and the same values centred to mean 0 and scaled to SD 1, used to group, correlate, and draw, never to test (section 1). |
 | **Eigengene / kME** | The first principal component of a set's member z-scores (its shared profile; drawn, and used as a bait's profile, never tested); a feature's correlation with its Data Group's eigengene. |
-| **Coherence** | The mean correlation between the features of a set across samples. For a Knowledge Group it is tested against random sets: the **coherence test** (section 4). |
-| **Enrichment test** | Whether a Knowledge Group's grouped features are concentrated in one Data Group, against random grouped features (section 4). |
+| **Coherence** | The mean correlation between the features of a set across samples. For a Knowledge Group it is tested against random sets: the **coherence test** (Knowledge Groups). |
+| **Enrichment test** | Whether a Knowledge Group's grouped features are concentrated in one Data Group, against random grouped features (Data Groups). |
 | **Permutation p-value** | (1 + *r*) / (1 + *n*), for *r* of *n* random sets at least as extreme as the observed one. |
 | **p / padj / BH / FDR** | p-value / Benjamini-Hochberg adjusted p-value. Calling every result with padj below the FDR (false discovery rate) keeps the expected share of false calls among them at the FDR. |
 | **Detection floor** | The value of a metabolite or protein in a sample that did not detect it: 2/3 of the lowest value detected in its table (section 1). |
-| **Bait** | A Knowledge Group, a Data Group, or a feature whose profile the other features are ranked against (section 6). |
+| **Bait** | A Knowledge Group, a Data Group, or a feature whose profile the other features are ranked against (Discover Relationships). |
 | **AUROC** | Area under the ROC curve: the probability that a true member is ranked above a non-member (0.5 = random). |
-| **Scope** | Where a set is tested: jointly across data types (a set whose features span them, in paired runs) or in one data type (section 3). |
-| **Latent factor** | An axis of variation across samples, found by MOFA+ from all data types at once. *Shared* factors move several data types, *specific* factors one (section 8). |
-| **Molecular family / genome neighbourhood** | Metabolite features joined by GNPS2 molecular-network edges (similar MS/MS spectra); genes near each other on a chromosome or contig. Context only (section 9). |
+| **Scope** | Where a set is tested: jointly across data types (a set whose features span them, in paired runs) or in one data type (Experimental Design Significance). |
+| **Latent factor** | An axis of variation across samples, found by MOFA+ from all data types at once. *Shared* factors move several data types, *specific* factors one (Latent Factors). |
+| **Molecular family / genome neighbourhood** | Metabolite features joined by GNPS2 molecular-network edges (similar MS/MS spectra); genes near each other on a chromosome or contig. Context only (section 4). |
 """
 
 REFERENCES = """
@@ -197,7 +203,7 @@ def _context_section(b) -> str:
     has_formula = b.has_formulas
     if not (mol.get("n_edges") or gen.get("n_genes") or has_formula):
         return ""
-    parts = ["#### 9. Context for unannotated features (display only)\n",
+    parts = ["#### 4. Context for unannotated features (display only)\n",
              "Nothing here is tested, and none of it counts as an annotation: an unannotated feature stays unannotated. "
              "It shows what surrounds a feature, so that a co-varying unannotated feature can be read through its "
              "annotated neighbours (\"view network\" / \"view locus\" in Discover Relationships; the Features tab).\n"]
@@ -248,8 +254,8 @@ def _data_forms(b) -> str:
     return f"""| Form | What it is | Used for |
 |---|---|---|
 | **Raw input** (`filtered_data.csv`) | The supplied counts or intensities after the presence/magnitude filters.{_mx_input_text(b)} Prenormalized data start in the log2 form. | The presence/magnitude filters and the sample size factors; detection (observed or not): detection rates, on/off by condition, and the values MOFA+ treats as missing; voom weights for raw transcript counts. Not plotted or tested. |
-| **log2 abundance** (`outlier_filtered_data.csv`; bundle `abundance_log`) | Each data type normalized and log2-transformed per sample (below). A difference of 1 is a two-fold change; levels compare within a data type, not across. | The replicate outlier filter; **every test** against the design (features, Data Groups, and Knowledge Groups), so every effect is a log2 fold change; variance-based feature selection; MOFA+ (section 8); "log-scale abundance" plots; adduct/isotope correlations (section 7). |
-| **Integrated z-scores** (`integrated_data.csv`; grouped features `integrated_data_selected.csv`; bundle `abundance_z`) | Each feature's log2 abundance centred to mean 0 and scaled to SD 1 across {across}, so all data types share one scale. | Forming the Data Groups (with `block_scale`, each data type weighted to equal total variance); the feature network (section 5); eigengenes, kME, and profile plots; the co-varying feature ranking (section 6); the sample map and sample similarity (Overview); "integrated z-score" plots. **Never tested.** |
+| **log2 abundance** (`outlier_filtered_data.csv`; bundle `abundance_log`) | Each data type normalized and log2-transformed per sample (below). A difference of 1 is a two-fold change; levels compare within a data type, not across. | The replicate outlier filter; **every test** against the design (features, Data Groups, and Knowledge Groups), so every effect is a log2 fold change; variance-based feature selection; MOFA+ (Latent Factors); "log-scale abundance" plots; adduct/isotope correlations (section 3). |
+| **Integrated z-scores** (`integrated_data.csv`; grouped features `integrated_data_selected.csv`; bundle `abundance_z`) | Each feature's log2 abundance centred to mean 0 and scaled to SD 1 across {across}, so all data types share one scale. | Forming the Data Groups (with `block_scale`, each data type weighted to equal total variance); the feature network (Data Groups); eigengenes, kME, and profile plots; the co-varying feature ranking (Discover Relationships); the sample map and sample similarity (Overview); "integrated z-score" plots. **Never tested.** |
 
 * **Why two scales.** A test needs each feature's own units and variance (limma moderates every feature's variance
   and reports log2 fold changes); grouping and correlation need all data types on one scale, which the z-scores
@@ -375,7 +381,7 @@ def _pct(v) -> str:
 
 def _factor_section(b) -> str:
     lf = b.latent
-    head = "#### 8. Shared latent factors (MOFA+)\n\n"
+    head = "#### Latent Factors\n\n"
     if not b.factors_available:
         reason = lf.get("skipped") or "the latent_factors stage has not run for this analysis"
         return head + f"Not fitted for this run: {reason}."
@@ -451,12 +457,13 @@ def layout(b, params):
     cu = m.get("counting_units", {})
     cv = b.term_covariation
     en = b.term_enrichment
+    gm = m.get("grouping_method")
     model_rows = "\n".join(f"| {ds} | {mm.get('method')} | {mm.get('n_samples')} | {mm.get('n_features', 0):,} | "
                            f"{mm.get('block') or '–'} | "
                            f"{'%.2f' % mm['block_correlation'] if mm.get('block_correlation') is not None else '–'} | "
                            f"{'∞' if mm.get('df_prior_infinite') else '%.1f' % mm['df_prior'] if mm.get('df_prior') is not None else '–'} |"
                            for ds, mm in b.models.items())
-    body = f"""
+    body_shared = f"""
 #### How to read the results
 
 * **Effect = level minus reference, on the log2 scale.** `pH9 vs pH7` is pH9 − pH7: +1 means twice as high at pH9,
@@ -467,17 +474,17 @@ def layout(b, params):
 * **Repeated measures.** An effect that differs between cultures (or other units) is replicated by cultures: 6
   cultures give 3 vs 3, however often each was sampled.
 * **Not tested:** co-varying feature rankings, eigengene profiles, networks, the sample map, and the Knowledge Group
-  counts on each Data Group's and Knowledge Group's page. They suggest hypotheses.
+  counts on each Data Group and Knowledge Group. They suggest hypotheses.
 
-#### What each page answers
+#### What each tab answers
 
-| Question | Method | Where |
+| Question | Method (section) | Tab |
 |---|---|---|
-| 1. How did the design variables, alone and together, affect features and biological processes? | Features: a linear model of the design per data type, with moderated t / F tests (section 2). Processes: one set test per Data Group (self-contained) and Knowledge Group (competitive) on the same model (section 3) | Experimental Design Significance; Features, Data Groups, and Knowledge Groups ("Split by" shows two factors together) |
-| 2. Which features, of the same and of different omic layers, co-vary across the conditions? | The run's Data Groups (no test); MOFA+ latent factors (section 8) | Data Groups, Latent Factors |
+| 1. How did the design variables, alone and together, affect features and biological processes? | Features: the linear model of the design (section 2). Processes: one set test per Data Group and Knowledge Group on the same model (Experimental Design Significance) | Experimental Design Significance; Features, Data Groups, and Knowledge Groups ("Split by" shows two factors together) |
+| 2. Which features, of the same and of different omic layers, co-vary across the conditions? | The run's Data Groups (no test); MOFA+ latent factors | Data Groups, Latent Factors |
 | 3. Which features share a pathway, reaction, or module, including across omic layers? | Annotations; KEGG and ModelSEED give genes and metabolites shared IDs (no test) | Knowledge Groups ("Shared across data types") |
-| 4. Which unannotated features co-vary with a pathway, reaction, annotation, Data Group, or feature? | Ranking by correlation with the bait's profile (no test; section 6) | Discover Relationships |
-| 5. Do the Knowledge Groups co-vary in the data, and are their grouped features concentrated in one Data Group? | The coherence and enrichment tests (section 4) | Knowledge Groups (Coherence Leaderboard); Data Groups (Enrichment Leaderboard) |
+| 4. Which unannotated features co-vary with a pathway, reaction, annotation, Data Group, or feature? | Ranking by correlation with the bait's profile (no test) | Discover Relationships |
+| 5. Do the Knowledge Groups co-vary in the data, and are their grouped features concentrated in one Data Group? | The coherence test (Knowledge Groups) and the enrichment test (Data Groups) | Knowledge Groups (Coherence Leaderboard); Data Groups (Enrichment Leaderboard) |
 
 #### 1. The data: three forms, and where each is used
 
@@ -493,10 +500,7 @@ used only to group, correlate, and draw.*
   One floor per table, the same in every sample, with no randomness.
 * **What the floor means for the tests.** A metabolite absent in every replicate of one condition has no spread
   there, so its test mainly says "absent here, present there", and its log2 FC is relative to the floor, not a
-  measured abundance. Read such features through "Detection by condition" (Features tab): the share of each
-  condition's samples{(' (' + m['condition_column'] + ')') if m.get('condition_column') else ''} that detected the
-  feature. *On/off by condition* means detected in at least {cfg.get('condition_specific_rate', 0.8):.0%} of one
-  condition's samples and in none of another's.
+  measured abundance. Read such features through their detection by condition (Features).
 * **Replicate outlier filter.** Before anything else, a feature is removed when one replicate departs from its
   replicate group (link-table `group`) more than chance allows: the largest studentized residual from the
   replicate-group means, tested on Student's t with a Bonferroni correction over replicates (Cook & Weisberg 1982;
@@ -506,10 +510,10 @@ used only to group, correlate, and draw.*
   low variance, which would make the moderated tests anti-conservative with few replicates; variance-based selection
   only chooses the features used for grouping.{_outlier_status(b)}
 
-#### 2. Features vs the experimental design: linear model
+#### 2. The linear model of the experimental design
 
 *In short: one linear model per data type (limma); each comparison is a difference of model means, adjusted for the
-other factors; variances borrow strength across features.*
+other factors; variances borrow strength across features. Every test against the design uses it.*
 
 * **Design.** Model: `{d.get('formula', '–')}` ({'from `user_settings.design` in project.yml' if d.get('source') == 'config' else 'automatic: an additive model of the link-table variables, without IDs, the bookkeeping columns `group`, `replicate`, and `unique_group`, columns that duplicate another, and combinations of other columns; set `user_settings.design` to choose'}).
   Categorical factors use treatment coding, continuous factors are centred, and interactions are pairwise products.
@@ -539,119 +543,12 @@ other factors; variances borrow strength across features.*
   * A comparison that needs a factor combination that was never sampled is not tested. Two factors without an
     interaction that were not fully crossed are compared through the model's predictions for the unsampled
     combinations, which assume the effects add up; the design notes at the top of this page name them.
-* **Multiple testing.** BH within each comparison and data type, so a strong response of one data type does not
-  relax the threshold for another. This bundle: {n_tests.get('moderated t', 0):,} moderated t and
-  {n_tests.get('moderated F', 0):,} moderated F tests.
 
 | Data type | Method | Samples | Features | Block | Block correlation | Prior df |
 |---|---|---|---|---|---|---|
 {model_rows}
 
-#### 3. Data Groups and Knowledge Groups vs the design: one set test per set
-
-*In short: does a Data Group move as a whole (self-contained set test)? Does a Knowledge Group move more than the
-rest of its data type (competitive set test)?*
-
-Sets are tested on the same model and comparisons as single features, on the members' per-sample log2 data (not an
-eigengene), once for every one-degree-of-freedom comparison:
-
-* **Data Groups: self-contained set test** (limma's fry; Wu *et al.* 2010; Giner & Smyth 2016), directional. A Data
-  Group's members were put together because they co-vary, so the question is whether the Data Group as a whole
-  responds. The test works in the residual space of the model, so it respects the block and the correlation between
-  members.
-* **Knowledge Groups: competitive set test** (limma's camera; Wu & Smyth 2012), on the members' moderated t
-  converted to z-scores, with a small preset correlation between members ({stt.CAMERA_INTER_FEATURE_COR}, limma's
-  default; an estimate per Knowledge Group from few residual degrees of freedom is noisy and very conservative). When
-  the design shifts many features, a self-contained test calls almost every large Knowledge Group significant; the
-  competitive test picks out those that stand out.
-* **One scope per set.** {'A set whose features span data types is tested jointly across them (one common block correlation); every other set in its own data type. To pool data types, the self-contained test divides each member effect by its posterior residual standard deviation, and the competitive test standardizes the z-scores within each data type, so a shift of a whole data type (e.g. most metabolites higher at one pH) does not make its Knowledge Groups look significant.' if b.set_info.get('joint') else 'Each set is tested in each data type where it has enough features (no joint test: ' + (b.set_info.get('joint_reason') or 'single data type') + ').'}
-* Sets need at least {cfg.get('min_set_size', 3)} features with complete data in their scope, one per compound
-  (section 7).{(' Knowledge Group analyses exclude ' + _term_exclusions(es) + '.') if _term_exclusions(es) else ''}
-  Effect = mean log2 FC of the members. BH within each comparison and annotation type (the Data Groups are one
-  family). This bundle: {n_tests.get('fry', 0):,} self-contained tests on
-  {b.set_info.get('n_groups_tested', 0):,} Data Groups and {n_tests.get('camera', 0):,} competitive tests on
-  {b.set_info.get('n_terms_tested', 0):,} Knowledge Groups.
-
-#### 4. Knowledge vs data: two tests on each Knowledge Group
-
-*In short: two different questions; a Knowledge Group can pass either, both, or neither.*
-
-| | Coherence test | Enrichment test |
-|---|---|---|
-| Question | Do the Knowledge Group's features rise and fall together? | Are its grouped features concentrated in one Data Group? |
-| Uses | The abundance profiles of all its features, grouped or not | Only which Data Group each of its grouped features joined |
-| Depends on the grouping | No | Yes |
-| Compared with | Random sets of features of the same data types and annotation type | Random sets of grouped features of the same data types and annotation type |
-| Correction | BH within each annotation type, over distinct feature sets | One BH across all annotation types, over distinct grouped feature sets |
-| Shown | Knowledge Groups tab: the coherence leaderboard, and each Knowledge Group in the Annotation Table | Data Groups tab: the enrichment leaderboard, and each Data Group's page (linked from each Knowledge Group) |
-
-* **Coherence test.** For every Knowledge Group with at least {cv.get('min_set_size', cfg.get('min_set_size', 3))}
-  features (one per compound): the mean Pearson correlation between its features' integrated z-scores across
-  samples, the same measure as a Data Group's coherence. It is signed: members that move in opposite directions
-  cancel, so a Knowledge Group split into two opposite camps scores low even when it responds (its competitive set
-  test and profile show that).
-  * Random sets have the same number of features of each data type, drawn from the features carrying the same
-    annotation type (for a KEGG pathway, features with any KEGG pathway), so what such features share in general,
-    e.g. metabolic genes that respond together, does not make every pathway look coherent.
-  * p = (1 + *r*) / (1 + *n*) for *r* of *n* random sets at least as coherent (Phipson & Smyth 2010).
-    {cv.get('n_random_sets', 1000):,} random sets are drawn, then ten times as many while fewer than
-    {cv.get('min_exceed', 10)} reach the Knowledge Group, up to {cv.get('max_random_sets', 100_000):,} (sequential
-    Monte Carlo; Besag & Clifford 1991), so the most coherent Knowledge Groups get p-values small enough to pass
-    correction.
-  * Knowledge Groups of one annotation type with identical features (e.g. reactions assigned through one EC number)
-    are one test; BH within each annotation type over these **distinct feature sets**.
-  * Small Knowledge Groups need a high coherence to pass, while a large one can pass with a mean correlation of a few
-    hundredths, so shares are also given per Knowledge Group size (5 features or fewer, 6–20, more than 20; the
-    chart on the Coherence Leaderboard): compare annotation types within one size. Counts per annotation type are in
-    "Annotation types at a glance" (Annotation Table).
-* **Enrichment test.** For every Knowledge Group with at least {en.get('min_grouped', 3)} grouped features (one per
-  compound; noise / unassigned is not a Data Group): one test, not one per Knowledge Group and Data Group pair.
-  * Each Data Group is scored by the probability of at least as many of the Knowledge Group's grouped features in it
-    if they had been dealt at random among the grouped features: a hypergeometric tail per data type, combined by
-    convolution, so a Data Group made mostly of one data type does not attract every Knowledge Group of that type.
-    The smallest score is the statistic, and its Data Group is reported as the best.
-  * p as for the coherence test ({en.get('n_random_sets', 1000):,} up to {en.get('max_random_sets', 100_000):,}
-    random sets), against random sets of grouped features with the same number per data type, drawn from the grouped
-    features carrying the same annotation type (min-p over the Data Groups; Westfall & Young 1993). This accounts for
-    picking the best of many Data Groups, for their sizes, and for only part of the features being grouped.
-  * Knowledge Groups with identical grouped features, of any annotation type, are one test. **One BH across all
-    annotation types** ({int(en.get('n_tests', 0)):,} tests in this run): enriched Knowledge Groups of every type are
-    read together, and a correction per type would, with few true hits, let a false call through in about half of
-    the runs.{_enrichment_text(b)}
-* **Few enriched Knowledge Groups is usual.** A pathway's enzymes and metabolites can respond in different directions
-  and at different times, a metabolite takes part in many pathways, and each feature joins one Data Group only (in
-  gene networks, guilt by association is the exception rather than the rule; Gillis & Pavlidis 2012). An enriched
-  Knowledge Group describes some of a Data Group's members, never the Data Group, so Data Groups are not named after
-  pathways.
-
-#### 5. The feature network
-
-*In short: how the features of the run connect; drawn, not tested.*
-
-{_network_section(b)}
-
-#### 6. Co-varying features: ranking against a bait
-
-*In short: which features follow the profile of a pathway, Data Group, or feature? A ranking, checked against how
-well the bait's own members would be found.*
-
-* **Bait.** A Knowledge Group of any annotation type, a Data Group, or a single feature. Its profile is the feature's
-  integrated z-scores, or for a Knowledge Group or Data Group the eigengene of its members' z-scores (one feature
-  per compound), signed to follow the members' mean.
-* **Ranking.** Every integrated feature of every data type, grouped or not, by its Pearson correlation with the
-  bait's profile; optionally by |r|, so anti-correlated features count too. The page lists unannotated features by
-  default; rank and percentile are among all integrated features. **Nothing is tested**: co-variation includes a
-  shared response to the design (two features that both rise with pH correlate whether or not they work together),
-  so the list is a set of hypotheses, ordered.
-* **Yardstick (Knowledge Groups and Data Groups).** Guilt by association often fails (Gillis & Pavlidis 2012), so
-  each member's correlation with the eigengene of the *other* members is computed (at most {bt.MAX_HELD_OUT}
-  members, a seeded sample of larger sets). Its median ("typical member r") is the bar a candidate has to reach to
-  look like a member. The AUROC of these held-out members against every other feature ("member recovery") says
-  whether the members co-vary at all; below {bt.WEAK_AUROC} the page warns that the candidates are unreliable.
-* The ranking uses every integrated feature, not network neighbours, so it also works when the network links only
-  different data types (e.g. genes to metabolites).
-
-#### 7. Redundant metabolite features
+#### 3. Redundant metabolite features
 
 *In short: one compound measured several times counts once; likely adducts and isotopes are flagged.*
 
@@ -667,23 +564,174 @@ well the bait's own members would be found.*
   ppm) are probably one compound. The derived feature is flagged (descriptive; nothing is removed). This run:
   {cu.get('n_adduct_flags', 0):,} flags.
 
+{_context_section(b)}
+"""
+    body_tabs = f"""
+### Methods by tab
+
+One section per tab, in the order of the tabs. Each builds on the shared foundations above.
+
+#### Experimental Design Significance
+
+*In short: features, Data Groups, Knowledge Groups, and latent factors against each comparison of the design.*
+
+* **Features.** The moderated t (two levels, a slope, a contrast) or F (all levels of a factor, an interaction) of
+  the linear model (section 2): a volcano plot, or ranked F statistics. BH within each comparison and data type, so
+  a strong response of one data type does not relax the threshold for another. This bundle:
+  {n_tests.get('moderated t', 0):,} moderated t and {n_tests.get('moderated F', 0):,} moderated F tests.
+* **Data Groups and Knowledge Groups: one set test per set.** Sets are tested on the same model and comparisons as
+  single features, on the members' per-sample log2 data (not an eigengene), once for every one-degree-of-freedom
+  comparison.
+  * **Data Groups: self-contained set test** (limma's fry; Wu *et al.* 2010; Giner & Smyth 2016), directional. A
+    Data Group's members were put together because they co-vary, so the question is whether the Data Group as a
+    whole responds. The test works in the residual space of the model, so it respects the block and the
+    correlation between members.
+  * **Knowledge Groups: competitive set test** (limma's camera; Wu & Smyth 2012), on the members' moderated t
+    converted to z-scores, with a small preset correlation between members ({stt.CAMERA_INTER_FEATURE_COR},
+    limma's default; an estimate per Knowledge Group from few residual degrees of freedom is noisy and very
+    conservative). When the design shifts many features, a self-contained test calls almost every large Knowledge
+    Group significant; the competitive test picks out those that stand out.
+  * **One scope per set.** {'A set whose features span data types is tested jointly across them (one common block correlation); every other set in its own data type. To pool data types, the self-contained test divides each member effect by its posterior residual standard deviation, and the competitive test standardizes the z-scores within each data type, so a shift of a whole data type (e.g. most metabolites higher at one pH) does not make its Knowledge Groups look significant.' if b.set_info.get('joint') else 'Each set is tested in each data type where it has enough features (no joint test: ' + (b.set_info.get('joint_reason') or 'single data type') + ').'}
+  * Sets need at least {cfg.get('min_set_size', 3)} features with complete data in their scope, one per compound
+    (section 3). Effect = mean log2 FC of the members. BH within each comparison and annotation type (the Data
+    Groups are one family). This bundle: {n_tests.get('fry', 0):,} self-contained tests on
+    {b.set_info.get('n_groups_tested', 0):,} Data Groups and {n_tests.get('camera', 0):,} competitive tests on
+    {b.set_info.get('n_terms_tested', 0):,} Knowledge Groups.
+* **Latent factors.** Each factor's scores against the design (Latent Factors, below).
+
+#### Features
+
+*In short: one feature's annotations, abundance, tests, and surroundings; nothing here is a new test.*
+
+* **Abundance across metadata.** "log-scale abundance" plots the log2 abundance, "integrated z-score" the z-scores
+  (section 1).
+* **Tests.** The feature's moderated t or F for every comparison (section 2).
+* **Detection rate.** The share of each condition's
+  samples{(' (' + m['condition_column'] + ')') if m.get('condition_column') else ''} that detected the feature
+  (metabolites and proteins with non-detects). *On/off by condition*: detected in at least
+  {cfg.get('condition_specific_rate', 0.8):.0%} of one condition's samples and in none of another's.
+* **Flags.** "Same compound as" and "likely adduct/isotope of" (section 3).
+* **Surroundings.** Network neighbours (Data Groups, below), latent-factor weights (Latent Factors, below), and its
+  molecular family or genome neighbourhood{' (section 4)' if _context_section(b) else ''}.
+
+#### Data Groups
+
+*In short: the run's groups of co-varying features, described here without a test; the enrichment test asks which
+Knowledge Groups have their grouped features concentrated in one.*
+
+* **How they are formed.** The run's grouping method ({gm}) groups the features selected for grouping
+  (variance-based selection, without the sample labels) by their integrated z-scores (section 1). A feature joins
+  at most one Data Group; those left out are noise / unassigned. The grouping is not a test.
+* **Feature network** (Groups Visualization). {_network_section(b)}
+* **Per Data Group** (Group Table, Group Highlight; descriptive). Coherence: the mean correlation between its
+  members. Eigengene: the first principal component of the members' z-scores (Langfelder & Horvath 2008), drawn as
+  its profile; kME: a member's correlation with it. The Knowledge Groups its members belong to, with the share of
+  each held here. Its response to the design is its self-contained set test (Experimental Design Significance).
+* **Enrichment test** (Enrichment Leaderboard, and each Data Group in Group Highlight). For every Knowledge Group
+  with at least {en.get('min_grouped', 3)} grouped features (one per compound; noise / unassigned is not a Data
+  Group): one test of whether they are concentrated in one Data Group, not one test per Knowledge Group and Data
+  Group pair. It uses only which Data Group each grouped feature joined, not abundances.
+  * Each Data Group is scored by the probability of at least as many of the Knowledge Group's grouped features in it
+    if they had been dealt at random among the grouped features: a hypergeometric tail per data type, combined by
+    convolution, so a Data Group made mostly of one data type does not attract every Knowledge Group of that type.
+    The smallest score is the statistic, and its Data Group is reported as the best.
+  * p = (1 + *r*) / (1 + *n*) for *r* of *n* random sets of grouped features (same number per data type, drawn from
+    the grouped features carrying the same annotation type) whose best score is at least as small (min-p over the
+    Data Groups; Westfall & Young 1993; Phipson & Smyth 2010). {en.get('n_random_sets', 1000):,} random sets are
+    drawn, then ten times as many while fewer than {en.get('min_exceed', 10)} reach the Knowledge Group, up to
+    {en.get('max_random_sets', 100_000):,} (sequential Monte Carlo; Besag & Clifford 1991). This accounts for picking
+    the best of many Data Groups, for their sizes, and for only part of the features being grouped.
+  * Knowledge Groups with identical grouped features, of any annotation type, are one test. **One BH across all
+    annotation types** ({int(en.get('n_tests', 0)):,} tests in this run): enriched Knowledge Groups of every type are
+    read together, and a correction per type would, with few true hits, let a false call through in about half of
+    the runs.{_enrichment_text(b)}
+  * **Few enriched Knowledge Groups is usual.** A pathway's enzymes and metabolites can respond in different
+    directions and at different times, a metabolite takes part in many pathways, and each feature joins one Data
+    Group only (in gene networks, guilt by association is the exception rather than the rule; Gillis & Pavlidis
+    2012). An enriched Knowledge Group describes some of a Data Group's members, never the Data Group, so Data Groups
+    are not named after pathways.
+
+#### Knowledge Groups
+
+*In short: features grouped by prior knowledge, one annotation each; the coherence test asks whether a Knowledge
+Group's features move together in the data.*
+
+* **What they are.** All features with one annotation, for {len(b.ann_types)} annotation types. KEGG and ModelSEED
+  give genes and metabolites shared IDs (e.g. a reaction with its enzyme's transcripts and its metabolites), so a
+  Knowledge Group can link omic layers ("Shared across data types"). Each compound counts once (section
+  3).{(' Every Knowledge Group analysis excludes ' + _term_exclusions(es) + '.') if _term_exclusions(es) else ''}
+* **Two tests on each Knowledge Group.** They answer different questions; a Knowledge Group can pass either, both,
+  or neither.
+
+| | Coherence test | Enrichment test |
+|---|---|---|
+| Question | Do the Knowledge Group's features rise and fall together? | Are its grouped features concentrated in one Data Group? |
+| Uses | The abundance profiles of all its features, grouped or not | Only which Data Group each of its grouped features joined |
+| Depends on the grouping | No | Yes |
+| Compared with | Random sets of features of the same data types and annotation type | Random sets of grouped features of the same data types and annotation type |
+| Correction | BH within each annotation type, over distinct feature sets | One BH across all annotation types, over distinct grouped feature sets |
+| Shown | Knowledge Groups tab: the coherence leaderboard, and each Knowledge Group in Group Highlight | Data Groups tab: the enrichment leaderboard, and each Data Group in Group Highlight |
+
+* **Coherence test** (Coherence Leaderboard, and each Knowledge Group in Group Highlight). For every Knowledge Group
+  with at least {cv.get('min_set_size', cfg.get('min_set_size', 3))} features (one per compound): the mean Pearson
+  correlation between its features' integrated z-scores across samples, the same measure as a Data Group's
+  coherence. It is signed: members that move in opposite directions cancel, so a Knowledge Group split into two
+  opposite camps scores low even when it responds (its competitive set test and profile show that).
+  * Random sets have the same number of features of each data type, drawn from the features carrying the same
+    annotation type (for a KEGG pathway, features with any KEGG pathway), so what such features share in general,
+    e.g. metabolic genes that respond together, does not make every pathway look coherent.
+  * p = (1 + *r*) / (1 + *n*) for *r* of *n* random sets at least as coherent (Phipson & Smyth 2010).
+    {cv.get('n_random_sets', 1000):,} random sets are drawn, then ten times as many while fewer than
+    {cv.get('min_exceed', 10)} reach the Knowledge Group, up to {cv.get('max_random_sets', 100_000):,} (sequential
+    Monte Carlo; Besag & Clifford 1991), so the most coherent Knowledge Groups get p-values small enough to pass
+    correction.
+  * Knowledge Groups of one annotation type with identical features (e.g. reactions assigned through one EC number)
+    are one test; BH within each annotation type over these **distinct feature sets**.
+  * Small Knowledge Groups need a high coherence to pass, while a large one can pass with a mean correlation of a few
+    hundredths, so shares are also given per Knowledge Group size (5 features or fewer, 6–20, more than 20; the
+    chart on the Coherence Leaderboard): compare annotation types within one size. Counts per annotation type are in
+    "Annotation types at a glance" (Group Table).
+* **Response to the design.** Each Knowledge Group's competitive set test (Experimental Design Significance), and
+  its eigengene drawn as its profile.
+
 {_factor_section(b)}
 
-{_context_section(b)}
+#### Discover Relationships
 
-#### Methods text for this run
+*In short: which features follow the profile of a pathway, Data Group, or feature? A ranking, checked against how
+well the bait's own members would be found.*
+
+* **Bait.** A Knowledge Group of any annotation type, a Data Group, or a single feature. Its profile is the feature's
+  integrated z-scores, or for a Knowledge Group or Data Group the eigengene of its members' z-scores (one feature
+  per compound), signed to follow the members' mean.
+* **Ranking.** Every integrated feature of every data type, grouped or not, by its Pearson correlation (rho) with
+  the bait's profile; optionally by |rho|, so anti-correlated features count too. The page lists unannotated
+  features by default; rank and percentile are among all integrated features. **Nothing is tested**: co-variation
+  includes a shared response to the design (two features that both rise with pH correlate whether or not they work
+  together), so the list is a set of hypotheses, ordered.
+* **Yardstick (Knowledge Groups and Data Groups).** Guilt by association often fails (Gillis & Pavlidis 2012), so
+  each member's correlation with the eigengene of the *other* members is computed (at most {bt.MAX_HELD_OUT}
+  members, a seeded sample of larger sets). Its median ("typical member rho") is the bar a candidate has to reach to
+  look like a member. The AUROC of these held-out members against every other feature ("member recovery") says
+  whether the members co-vary at all; below {bt.WEAK_AUROC} the page warns that the candidates are unreliable.
+* The ranking uses every integrated feature, not network neighbours, so it also works when the network links only
+  different data types (e.g. genes to metabolites).{' Context columns: section 4.' if _context_section(b) else ''}
+
+### Methods text for this run
 
 Ready to adapt for a publication. Numbers and settings are filled in from this bundle.
 """
     return html.Div([
-        ui.page_header("Methods", "Every statistic in the explorer, why it was chosen, and a methods paragraph for "
-                                  "this run."),
+        ui.page_header("Methods", "Every statistic in the explorer and why it was chosen: first the foundations "
+                                  "every tab shares, then one section per tab, then a methods paragraph for this "
+                                  "run."),
         html.Div([
             *_warnings(b),
-            dcc.Markdown(GLOSSARY, className="methods-md"),
-            dcc.Markdown(body, className="methods-md"),
+            dcc.Markdown(SHARED_HEAD + GLOSSARY, className="methods-md"),
+            dcc.Markdown(body_shared, className="methods-md"),
+            dcc.Markdown(body_tabs, className="methods-md"),
             html.Div(dcc.Markdown(_run_paragraph(b)), className="methods-paragraph"),
-            dcc.Markdown("#### References\n" + REFERENCES, className="methods-md mt-3"),
+            dcc.Markdown("### References\n" + REFERENCES, className="methods-md mt-3"),
             html.Div(f"Explorer bundle schema {m.get('schema_version')}, built {m.get('built_at')}.",
                      className="small text-secondary mt-3"),
         ], className="methods"),
