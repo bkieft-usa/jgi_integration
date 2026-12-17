@@ -56,13 +56,13 @@ These points apply on every page.
 | **Overview** | How do the samples relate, and what was annotated? Links each of the five questions to its page. | |
 | **Experimental Design Significance** | Q1: which features, Data Groups, Knowledge Groups, and latent factors respond to each design comparison? | |
 | **Features** | What is known about one feature, and how does it respond? | Feature List, Feature Highlight |
-| **Data Groups** | Q2: which features co-vary across the samples? Q5: which Knowledge Groups have their grouped features concentrated in one Data Group (enrichment test)? | Groups Visualization, Enrichment Leaderboard |
-| **Knowledge Groups** | Q3: what do the features of one pathway, module, reaction, or compound class do? Q5: which Knowledge Groups' features move together (coherence test)? | Annotation Table, Coherence Leaderboard |
+| **Data Groups** | Q2: which features co-vary across the samples? Q5: which Knowledge Groups have their grouped features concentrated in one Data Group (enrichment test)? | Groups Visualization, Group Table, Group Highlight, Enrichment Leaderboard |
+| **Knowledge Groups** | Q3: what do the features of one pathway, module, reaction, or compound class do? Q5: which Knowledge Groups' features move together (coherence test)? | Group Table, Group Highlight, Coherence Leaderboard |
 | **Latent Factors** | Q2 for paired runs: which processes move together across omic layers, and which are specific to one? | Overview, Factor Highlight |
 | **Discover Relationships** | Q4: which features, especially unannotated ones, follow a bait? | |
-| **Methods** | Every statistic in plain language, with a methods paragraph for this run. | |
+| **Methods** | Every statistic in plain language: the shared foundations, then one section per tab, then a methods paragraph for this run. | |
 
-Subtabs sit under a page's title and description. Opening an item (a feature, a Data Group, a Knowledge Group, or a factor) by a click or a link shows the subtab that holds it. A link can also name a subtab with `tab=`, e.g. `/groups?tab=enrichment` or `/terms?tab=coherence`.
+Subtabs sit under a page's title and description. Opening an item (a feature, a Data Group, a Knowledge Group, or a factor) by a click or a link shows the subtab that holds it. Opening a Data Group or Knowledge Group lands on its page's **Group Highlight**. A link can also name a subtab with `tab=`, e.g. `/groups?tab=table`, `/groups?tab=enrichment`, or `/terms?tab=coherence`.
 
 ### Overview
 - Summary tiles: samples; for each data type its integrated features, out of the features in its raw data (`raw_data.csv`, before linking and the data-processing filters), and the share annotated; grouped features; Data Groups; Knowledge Groups (distinct annotation type and ID, with at least one integrated feature); annotation types (on two lines: how many have features of more than one data type, and how many of one).
@@ -102,37 +102,46 @@ Titled "Feature and Group Associations with Metadata": it tests features, Data G
 - A **Context** card (below) and **Use this feature as bait**.
 
 ### Data Groups
-**Groups Visualization** holds the network, the highlights, the table of Data Groups, and the opened Data Group; **Enrichment Leaderboard** holds the enrichment test.
+Four subtabs:
+- **Groups Visualization**: the feature network and the highlights.
+- **Group Table**: every Data Group, one row each: its features (in total and per data type), the data types, the share annotated, coherence (the mean correlation between members), the strongest design response (the comparison with the smallest padj of its self-contained set test, and that padj), and the number of Knowledge Groups the enrichment test places in it. "Only Data Groups spanning data types" filters it. The Data Group size distribution sits below. Click a Data Group to open it in Group Highlight.
+- **Group Highlight**: one Data Group in detail (below). Pick it from the list, or click one anywhere: the network, the Group Table, the Enrichment Leaderboard, or a link from another tab.
+- **Enrichment Leaderboard**: the enrichment test (below).
+
+Groups Visualization:
 - **The network.**
   - For `network_modules` and `leiden_knn` it is the network the Data Groups were found on.
   - For the other methods it is a derived nearest-neighbour correlation network, drawn one cluster per Data Group.
   - Hierarchical clustering, HDBSCAN, and WGCNA also show their clustering tree. A WGCNA module merged from distant branches appears on each branch, and grey (unassigned) features are left out of the drawing.
 - **Large networks.** Above 20,000 edges, each feature's strongest edges are drawn first. Positions, degrees, neighbours, and every statistic use all edges, and the caption says how many are drawn.
-- **Display.** Colour by Data Group, data type, or annotation status, and highlight Data Groups, Knowledge Groups, or features (search by ID or name; several at once). Opening a Data Group (a row of the table, a point of the network, or a link from another tab) adds it to the highlights in place of the Data Group opened before; remove it there to turn it off. "Only Data Groups spanning data types" filters the table and the Data Group picker; the Enrichment Leaderboard has its own switch (by the Data Group each Knowledge Group is enriched in).
+- **Display.** Colour by data type (the default), Data Group, or annotation status, and highlight Data Groups, Knowledge Groups, or features (search by ID or name; several at once). Opening a Data Group adds it to the highlights in place of the Data Group opened before; remove it there to turn it off. The Enrichment Leaderboard has its own "spanning data types" switch (by the Data Group each Knowledge Group is enriched in).
 - **Enrichment Leaderboard: Knowledge Groups concentrated in one Data Group** (Q5). Every Knowledge Group whose grouped features are concentrated in one Data Group (enrichment padj below the sidebar's FDR), one row per distinct grouped feature set. Each row gives the Data Group, the grouped features there and tested, the share there, enrichment p and padj, and how many Knowledge Groups have these grouped features. Rows are ranked by enrichment p, then the share. A chart above the table shows each enriched Knowledge Group under its Data Group, with the share of its grouped features there and in the other Data Groups ("k of n"); click a bar to open the Data Group. Few or none is usual.
-- **A selected Data Group shows:**
+- **Group Highlight: a Data Group shows:**
   - its eigengene profile (display only) with its self-contained set test results;
   - the Knowledge Groups its members belong to: a note naming the Knowledge Groups (of every annotation type) that the enrichment test finds concentrated here, a bar chart of the Knowledge Groups of one annotation type with the most members here (enriched ones coloured and always drawn), and a table of every Knowledge Group with at least two members here. Each row gives whether it is enriched here (and its enrichment padj), the members here (in total and per data type), the Knowledge Group's features in the integrated data, the share of them held here, the other Data Groups holding the rest, and those in no Data Group. Enriched Knowledge Groups come first, then the rest by members here. A broad Knowledge Group can lead by count while holding a small share; sort by share for the other view. These Knowledge Groups, enriched or not, describe some members, not the Data Group: Data Groups are never named after a Knowledge Group;
-  - its members, the network among them, and the Data Group size distribution;
+  - its members and the network among them;
   - **Use this Data Group as bait**.
 
 ### Knowledge Groups
-**Annotation Table** holds the Knowledge Group search, "Browse by annotation type", and the opened Knowledge Group (or, with none open, the annotation types); **Coherence Leaderboard** holds the coherence test across Knowledge Groups.
-- Type a pathway, module, reaction, KO, EC, COG, or compound class to see:
+Three subtabs:
+- **Group Table**: every Knowledge Group, one row each: its type and name, its features (in total and per data type), the data types, its coherence test (coherence, padj, and whether it co-varies), its grouped features and the Data Group the enrichment test places them in, and its strongest design response (the comparison with the smallest padj of its competitive set test). Pick an annotation type to list only its Knowledge Groups, or "Shared across data types" for Knowledge Groups with features of more than one data type (e.g. a KEGG reaction with genes and metabolites); "Only Knowledge Groups spanning data types" also filters it. The Knowledge Group column stays in view when the table scrolls sideways. **Annotation types at a glance** sits below (see below). Click a Knowledge Group to open it in Group Highlight.
+- **Group Highlight**: one Knowledge Group in detail. Pick it from the list (every Knowledge Group, of every type), or click one anywhere: the Group Table, the Coherence Leaderboard, or a link from another tab.
+- **Coherence Leaderboard**: the coherence test across Knowledge Groups (below).
+
+- **Group Highlight.** Type a pathway, module, reaction, KO, EC, COG, or compound class to see:
   - its **coherence test** (Q5): its coherence (mean correlation between all its features, grouped or not), tested against random sets of features of the same data types and annotation type (coherence p, padj), with a chart of its coherence beside the random range. Does not depend on the Data Groups;
   - how its features divide among Data Groups, with one line giving its enrichment test result (Data Groups tab) and the enriched Data Group coloured;
   - its eigengene profile (display only) with its competitive set test results for every comparison;
   - every feature carrying it, and summary statistics.
 - **Use this Knowledge Group as bait**.
-- **Annotation types at a glance** (Annotation Table, no Knowledge Group open). One row per annotation type with descriptive counts: the data types whose features carry it (e.g. `Transcripts (tx); Metabolites (mx)`), annotated features, Knowledge Groups, Knowledge Groups shared across data types, Knowledge Groups scored for coherence, the distinct feature sets among them (Knowledge Groups with identical features count once), the percentage of those sets that co-vary more than random features (coherence test), and the number of distinct grouped feature sets concentrated in one Data Group (enrichment test), both at the sidebar's FDR. Click an annotation type to see which Data Groups its features fall in (click a bar to open the Data Group), and its Knowledge Groups.
+- **Annotation types at a glance** (Group Table, below the table). One row per annotation type with descriptive counts: the data types whose features carry it (e.g. `Transcripts (tx); Metabolites (mx)`), annotated features, Knowledge Groups, Knowledge Groups shared across data types, Knowledge Groups scored for coherence, the distinct feature sets among them (Knowledge Groups with identical features count once), the percentage of those sets that co-vary more than random features (coherence test), and the number of distinct grouped feature sets concentrated in one Data Group (enrichment test), both at the sidebar's FDR. Click an annotation type to see which Data Groups its features fall in (click a bar to open the Data Group), and its Knowledge Groups.
 - **Coherence Leaderboard: Knowledge Groups whose features move together** (Q5). Every Knowledge Group whose features co-vary more than random features (coherence padj below the sidebar's FDR), one row per distinct feature set (Knowledge Groups with identical features share a row). Rows are ranked by coherence p, then coherence. p, unlike padj, does not depend on how many Knowledge Groups an annotation type has; Knowledge Groups that no random set reached share the smallest p, and coherence orders them. Each row also gives the features per data type, the coherence, the random sets' median and 95th percentile, coherence p and padj, and how many Knowledge Groups have these features. Large Knowledge Groups pass at smaller correlations than small ones. A chart above the table shows the top 25: each Knowledge Group's coherence (dot) beside the range of random sets of the same composition (grey bar, median to 95th percentile). Click a dot or a Knowledge Group to open it.
 - **Coherence test by annotation type and Knowledge Group size** (Coherence Leaderboard, below the leaderboard). The share of each annotation type's distinct feature sets that co-vary more than random features, in one panel per Knowledge Group size (5 features or fewer, 6–20, more than 20).
   - Knowledge Groups with identical features (e.g. reactions assigned through one EC number) pass or fail together, so they count once.
   - Random sets of many features vary little, so large Knowledge Groups pass at a much lower coherence than small ones. Compare annotation types within one panel.
   - A size band with fewer than 5 distinct feature sets shows "n < 5" instead of a bar.
-  - Click a bar to browse that type's Knowledge Groups (in the Annotation Table).
-- "Only Knowledge Groups spanning data types" applies to the search and the lists in the Annotation Table; the Coherence Leaderboard has its own switch for the leaderboard and the chart by size.
-- "Browse by annotation type" lists the Knowledge Groups of one type, with coherence, grouped features, and the Data Group the enrichment test places it in. "Shared across data types" lists Knowledge Groups with features of more than one data type (e.g. a KEGG reaction with genes and metabolites).
+  - Click a bar to list that type's Knowledge Groups in the Group Table.
+- The Coherence Leaderboard has its own "spanning data types" switch for the leaderboard and the chart by size.
 
 ### Latent Factors
 - For paired runs with the `latent_factors` stage (MOFA+): the variance each factor explains in each data type, its class (shared, `tx-specific`, ...), and its stability across restarts.
@@ -145,17 +154,20 @@ Titled "Feature and Group Associations with Metadata": it tests features, Data G
 - Without the stage, or for unpaired runs, the page says why.
 
 ### Discover Relationships
-- **Ranking.** Pick a bait: a Knowledge Group, a Data Group, or one feature. Every integrated feature is ranked by its Pearson correlation r with the bait's profile; for a Knowledge Group or Data Group, that is the eigengene of its members. A switch ranks by |r| instead, which includes anti-correlated features.
+The page title reads "Find co-varying features using a feature or group as bait".
+- **Ranking.** Pick a bait: a Knowledge Group, a Data Group, or one feature. Every integrated feature is ranked by rho, its Pearson correlation with the bait's profile; for a Knowledge Group or Data Group, that is the eigengene of its members. A switch ranks by |rho| instead, which includes anti-correlated features. The page writes rho in full so it is not read as R².
 - **Filters.** Show unannotated features (the default), features outside the bait, or all features; filter by data type.
 - **Yardstick for a Knowledge Group or Data Group.**
   - The median correlation of each member with the eigengene of the other members: the bar a candidate must reach to look like a member.
   - The AUROC of these held-out members against every other feature. Below 0.6 is flagged: the members barely co-vary, so their candidates are unreliable.
-- **Plot.** The bait is plotted with its top 5 candidates by a metadata variable (**Plot by**; `group`, each sample's combination of design levels, when the samples have it). Tick **add to plot** to draw others (up to 20), in grey and labelled at the end of their line. Long level names are turned 45° and the legend sits below the axis title, so neither overlaps.
+- **Plot.** The bait is plotted with its top 5 candidates by a metadata variable (**Plot by**; `group`, each sample's combination of design levels, when the samples have it). Tick **add to plot** to draw others (up to 20), in grey and labelled at the end of their line. The rows already drawn (the top 5, and a bait feature when the table shows it) have their box greyed out. Long level names are turned 45° and the legend sits below the axis title, so neither overlaps.
 - **Context columns**, when the run has context: **bait links**, **annotated context**, and **context** (view network / view locus).
 - Nothing on this page is a test.
 
 ### Methods
-- Every statistic in plain language with references.
+- **Shared foundations**: the glossary, how to read a result, what each tab answers, the three forms of the data, the linear model of the design, redundant metabolite features, and the context shown for unannotated features.
+- **Methods by tab**: one section per tab (Experimental Design Significance, Features, Data Groups, Knowledge Groups, Latent Factors, Discover Relationships), so the method behind any analysis sits under the tab that shows it.
+- References for every method.
 - A methods paragraph for this run with its numbers filled in, ready to adapt for a publication.
 - Design notes, and comparisons the samples cannot estimate, listed as warnings.
 
@@ -172,7 +184,7 @@ Two optional inputs describe where a feature sits, which helps to interpret an u
     - line width follows the cosine.
 
     Families larger than 150 features draw the part closest to the opened feature. Click a node to open its feature.
-  - The table lists each family member with its m/z difference from the opened feature, its cosine when directly linked, its Data Group, whether it is annotated, and r.
+  - The table lists each family member with its m/z difference from the opened feature, its cosine when directly linked, its Data Group, whether it is annotated, and rho (its correlation with the bait).
 - **Genome neighbourhood** (genes and proteins; the GFF3 file, see [setup.md](setup.md#gff3-file)).
   - "View locus" draws `genomic_window` genes on each side of the gene along its sequence, as arrows in the direction of their strand. Each gene is labelled with its name: from the annotation table, else the GFF3 product, else the ID.
   - Colours:
@@ -187,7 +199,7 @@ Two optional inputs describe where a feature sits, which helps to interpret an u
     - how many genes away from the opened one, gene ID, name, and strand;
     - coordinates;
     - whether it is in the data and annotated;
-    - Data Group and r.
+    - Data Group and rho (correlation with the bait).
 
 The sidebar's "This run" section lists the samples, Data Groups, and annotation types; click a line to expand it. Its "Experiment" section gives the design's model terms and the repeated-measures block. The top bar shows the run (analysis path), the search box, and the dark-mode switch.
 
@@ -274,7 +286,7 @@ See [output_files_explained.md](output_files_explained.md#three-forms-of-the-qua
 | Depends on the grouping | No | Yes |
 | Compared with | Random sets of features of the same data types and annotation type | Random sets of grouped features of the same data types and annotation type |
 | Correction | BH within each annotation type, over distinct feature sets | One BH across all annotation types, over distinct grouped feature sets |
-| Shown | Knowledge Groups tab: the Coherence Leaderboard, and each Knowledge Group in the Annotation Table | Data Groups tab: the Enrichment Leaderboard, and each Data Group's page (linked from each Knowledge Group) |
+| Shown | Knowledge Groups tab: the Coherence Leaderboard, and each Knowledge Group in Group Highlight | Data Groups tab: the Enrichment Leaderboard, and each Data Group in Group Highlight (linked from each Knowledge Group) |
 
 - **Coherence test.** For each Knowledge Group with at least `min_set_size` features (one per compound), the mean Pearson correlation between its features' integrated z-scores. This is the same measure as a Data Group's coherence.
 - **Test against random features.**
