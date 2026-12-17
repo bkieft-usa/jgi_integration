@@ -104,21 +104,32 @@ def test_search_finds_terms_groups_and_features(app):
 def test_group_detail_callbacks(app):
     b = app.bundle
     detail = _cb(app, "gr-summary.children")
-    summary, tabs = detail("?group=group_1", False, FILTERS)
+    summary, tabs = detail("?group=group_1", FILTERS)
     assert tabs is not None
     assert b.groups.at["group_1", "composition"] in str(summary)          # features per data type
-    hint, below = detail("", False, FILTERS)                             # the list of groups
-    assert all(f"n_{d}" in str(hint) for d in b.dtypes) and "n_dtypes" in str(hint)
-    assert below is None                                                 # the leaderboard has its own subtab
+    hint, below = detail("", FILTERS)                                    # no Data Group open: a pointer
+    assert "Pick a Data Group" in str(hint) and below is None
+    # the Group Table: every Data Group with its features per data type, design response, and enriched Knowledge Groups
+    table = _cb(app, "gr-table.children")
+    full = str(table(False, FILTERS))
+    assert all(f"n_{d}" in full for d in b.dtypes) and "n_dtypes" in full and "gr-table-grid" in full
+    from explorer.pages import groups as groups_page
+    rows = groups_page.group_table_rows(b, False, 0.05).set_index("group")
+    assert rows.at["group_1", "n_enriched"] >= 1                         # the planted module is enriched there
+    assert rows["response"].str.contains(" · ").any()
     spanning = b.groups.index[(b.groups["n_dtypes"] > 1) & ~b.groups["is_noise"]]
     single = b.groups.index[(b.groups["n_dtypes"] == 1) & ~b.groups["is_noise"]]
     assert len(spanning) and len(single)
-    only, _ = detail("", True, FILTERS)
-    assert spanning[0] in str(only) and single[0] not in str(only)
-    pick = _cb(app, "gr-color-groups.options")
-    assert {o["value"] for o in pick(True, [])} == set(spanning)
-    assert {o["value"] for o in pick(True, [single[0]])} == set(spanning) | {single[0]}   # a chosen group stays
-    assert all(f"({b.groups.at[o['value'], 'composition']})" in o["label"] for o in pick(False, []))
+    only = str(table(True, FILTERS))
+    assert f"'{spanning[0]}'" in only and f"'{single[0]}'" not in only
+    # the Data Group picker of Group Highlight follows the URL, with the opened Data Group among its options
+    sync = _cb(app, "gr-pick.value")
+    value, opts = sync("?group=group_1", "/groups")
+    assert value == "group_1" and "group_1" in {o["value"] for o in opts}
+    assert all(f"({b.groups.at[o['value'], 'composition']})" in o["label"] for o in opts)
+    assert sync("", "/groups")[0] is None and sync("?group=nope", "/groups")[0] is None
+    assert sync("?group=group_1", "/terms") == (no_update_sentinel(),) * 2
+    assert _cb(app, "url.href", "gr-pick")("group_2", "?group=group_1", "/groups") == "/groups?group=group_2"
     comp = _cb(app, "gr-comp.figure")
     fig, style, note, table = comp("?group=group_1", "kegg_module", FILTERS, "light")
     assert style == {"height": f"{fig.layout.height}px"}                 # responsive graph: height via style
@@ -245,12 +256,18 @@ def test_association_and_term_callbacks(app):
     assert _cb(app, "as-flip-wrap.style")("organism", "o1 vs o0") == {}
     assert _cb(app, "as-flip-wrap.style")("organism", "omnibus") == {"display": "none"}
     body = _cb(app, "tm-body.children")
-    text = str(body("?term=kegg_module%3A%3AM00001", None, False, FILTERS))
+    text = str(body("?term=kegg_module%3A%3AM00001", FILTERS))
     assert "Use this Knowledge Group as bait" in text and "/discovery?bait=term%3Akegg_module%3A%3AM00001" in text
     assert b.terms.at["kegg_module::M00001", "composition"] in text
-    shared = str(body("", "__shared__", False, FILTERS))
-    assert "tm-browse-grid" in shared or "n_dtypes" in shared
-    browse_all, browse_spanning = str(body("", "kegg_module", False, FILTERS)), str(body("", "kegg_module", True, FILTERS))
+    assert "Pick a Knowledge Group" in str(body("", FILTERS))              # none open: a pointer
+    # the Group Table: every Knowledge Group, one annotation type, or those shared across data types
+    kg_table = _cb(app, "tm-table.children")
+    everything = str(kg_table(None, False, FILTERS))
+    assert "tm-table-grid" in everything and f"{len(b.terms):,} Knowledge Groups" in everything
+    assert "'annotation'" in everything                                   # every type: a type column
+    shared = str(kg_table("__shared__", False, FILTERS))
+    assert f"{int((b.terms['n_dtypes'] > 1).sum()):,} Knowledge Groups shared across data types" in shared
+    browse_all, browse_spanning = str(kg_table("kegg_module", False, FILTERS)), str(kg_table("kegg_module", True, FILTERS))
     km = b.terms[b.terms["ann_type"] == "kegg_module"]
     one_type = km.index[km["n_dtypes"] == 1]
     assert len(one_type) and f"'{one_type[0]}'" in browse_all and f"'{one_type[0]}'" not in browse_spanning
@@ -260,11 +277,11 @@ def test_association_and_term_callbacks(app):
     assert "camera" not in str(table) and "display only" in fig.layout.yaxis.title.text
     # the term page reports its coherence test, and the enrichment test (Data Groups tab) in one line
     from explorer import term_tests as kt
-    text = str(body("?term=kegg_module%3A%3AM00001", None, False, FILTERS))
+    text = str(body("?term=kegg_module%3A%3AM00001", FILTERS))
     assert kt.COHERENCE_TEST in text and kt.ENRICHMENT_TEST not in text and "Data Groups holding them" in text
     assert "Co-varies more than random features" in text and "coherence p " in text
     assert "Enrichment test" in text and "enriched in " in text and "/groups?group=group_1" in text
-    rnd = str(body("?term=kegg_module%3A%3AM00099", None, False, FILTERS))
+    rnd = str(body("?term=kegg_module%3A%3AM00099", FILTERS))
     assert "not concentrated in one Data Group" in rnd and "Not more than random features" in rnd
     coherence = _cb(app, "tm-coherence.figure")("?term=kegg_module%3A%3AM00001", FILTERS, "light")
     assert [t.name for t in coherence.data][1:] == ["co-varies more than random features"]
@@ -274,7 +291,7 @@ def test_association_and_term_callbacks(app):
     assert len(hit) == 1 and list(hit[0].y) == ["group_1"] and "Coloured: group_1" in note
     fig, note = _cb(app, "tm-groups.figure")("?term=kegg_module%3A%3AM00099", FILTERS, "light")
     assert not fig.layout.showlegend and "Coloured" not in note
-    browse = str(body("", "kegg_module", False, FILTERS))
+    browse = str(kg_table("kegg_module", False, FILTERS))
     assert "enriched_in" in browse and "n_groups" not in browse and "enrichment_padj" not in browse
 
 
@@ -320,16 +337,28 @@ def test_discovery_and_methods(app):
     assert rows("tx_g0f0") not in unannotated
     assert "dc-grid" in str(body("feature:tx_g0f0", "all", "tx", True, "dark"))
     assert "Search for a Knowledge Group" in str(body(None, "unannotated", "all", False, "light"))
+    # correlations read "rho" (not "r", which could be taken for R²); rows the plot already draws (the top
+    # candidates) cannot be added to it: their "add to plot" boxes are greyed out
+    shown = body("term:kegg_module::M00001", "all", "all", False, "light")
+    grid = _find(shown, {"type": "nav-grid", "id": "dc-grid"})
+    assert {"field": "r", "headerName": "rho"}.items() <= next(c for c in grid.columnDefs if c["field"] == "r").items()
+    assert "addable" in grid.dashGridOptions["rowSelection"]["isRowSelectable"]["function"]
+    addable = [r["addable"] for r in grid.rowData]
+    n_top = min(len(addable), 5)
+    assert addable[:n_top] == [False] * n_top and all(addable[n_top:])
+    assert "Typical member rho" in str(shown) and "|rho|" in str(body("term:kegg_module::M00001", "all", "all",
+                                                                      True, "light"))
     # a data-driven group as the bait: its members are excluded unless every feature is shown
     text = str(body("group:group_1", "not_term", "all", False, "light"))
     assert "Member recovery (AUROC)" in text and "/groups?group=group_1" in text and "Data Group member" not in text
     assert "Data Group member" in str(body("group:group_1", "all", "all", False, "light"))
-    summary, _ = _cb(app, "gr-summary.children")("?group=group_1", False, FILTERS)
+    summary, _ = _cb(app, "gr-summary.children")("?group=group_1", FILTERS)
     assert "Use this Data Group as bait" in str(summary) and "/discovery?bait=group%3Agroup_1" in str(summary)
     # the bait a button sends wins: the tab's controls follow the URL, not a remembered earlier edit
     from explorer import components as ui
     from explorer.pages import discovery
     page = discovery.layout(b, {"bait": "group:group_1"})
+    assert "Find co-varying features using a feature or group as bait" in str(page)
     ui.persist_tree(page)
     controls = {}
 
@@ -416,19 +445,19 @@ def test_features_tab_overview_panel_and_scoped_term_search(app):
     # term search limited to the browsed annotation type
     hits = b.search("glycolysis", kinds=["term"], ann_type="kegg_pathway")
     assert hits and all(h["value"].startswith("term:kegg_pathway::") for h in hits)
+    # the Group Highlight picker searches every Knowledge Group
     picker = _cb(app, "tm-pick.value")
-    _, opts, placeholder = picker("", "glyco", "kegg_module", False, None, "/terms")
-    assert all(o["value"].startswith("kegg_module::") for o in opts) and "KEGG module" in placeholder
-    _, opts, placeholder = picker("", None, "kegg_module", True, None, "/terms")
-    assert opts and all(b.terms.at[o["value"], "n_dtypes"] > 1 for o in opts if not o.get("disabled"))
-    assert "spanning data types" in placeholder
+    _, opts = picker("", "glyco", None, "/terms")
+    assert any(o["value"] == "kegg_module::M00001" for o in opts)
+    _, opts = picker("", None, None, "/terms")
+    assert opts                                                         # opens with a list
     # a Knowledge Group opened by the URL (e.g. a leaderboard dot) shows in the picker, with its option
     from urllib.parse import urlencode
     term = b.terms.index[0]
-    value, opts, _ = picker("?" + urlencode({"term": term}), None, None, False, None, "/terms")
+    value, opts = picker("?" + urlencode({"term": term}), None, None, "/terms")
     assert value == term and term in {o["value"] for o in opts}
-    assert picker("?tab=coherence", None, None, False, term, "/terms")[0] is None
-    assert picker("?term=x", None, None, False, None, "/groups") == (no_update_sentinel(),) * 3
+    assert picker("?tab=coherence", None, term, "/terms")[0] is None
+    assert picker("?term=x", None, None, "/groups") == (no_update_sentinel(),) * 2
 
 
 def test_overview_counts_raw_features_and_terms_leaderboard(app):
@@ -451,11 +480,12 @@ def test_overview_counts_raw_features_and_terms_leaderboard(app):
     # question 5 is answered on two tabs, one test each
     assert "Knowledge Groups (coherence test)" in page and "Data Groups (enrichment test)" in page
     assert "/comparison" not in page
-    # the annotation types sit on the Annotation Table's landing view; the leaderboard has its own subtab
-    body = _cb(app, "tm-body.children")
-    landing = str(body("", None, False, FILTERS))
-    assert "tm-anntypes" in landing and "tm-leaderboard" not in landing
-    assert "tm-anntypes" not in str(body("?term=kegg_module%3A%3AM00001", None, False, FILTERS))
+    # the annotation types sit in the Group Table; the opened Knowledge Group and the leaderboard have their own
+    # subtabs
+    page = _cb(app, "page.children")("/terms", "", {})[0]
+    table_tab = str(_find(page, "tm-subtabs").children[0])
+    assert "tm-anntypes" in table_tab and "tm-table" in table_tab and "tm-leaderboard" not in table_tab
+    assert "tm-anntypes" not in str(_cb(app, "tm-body.children")("?term=kegg_module%3A%3AM00001", FILTERS))
     # the coherence leaderboard: Knowledge Groups whose features co-vary more than random features, one row per
     # feature set
     board = terms.leaderboard(b, 0.05)
@@ -569,8 +599,9 @@ def test_tabs_split_their_views_into_subtabs(app, lf_app):
     """Data Groups, Knowledge Groups, Features, and Latent Factors show their views as subtabs under the title; the
     subtab follows what the URL opens, and ``tab=`` opens one by name."""
     route = _cb(app, "page.children")
-    expected = {"/groups": ("gr-subtabs", ["Groups Visualization", "Enrichment Leaderboard"]),
-                "/terms": ("tm-subtabs", ["Annotation Table", "Coherence Leaderboard"]),
+    expected = {"/groups": ("gr-subtabs", ["Groups Visualization", "Group Table", "Group Highlight",
+                                           "Enrichment Leaderboard"]),
+                "/terms": ("tm-subtabs", ["Group Table", "Group Highlight", "Coherence Leaderboard"]),
                 "/feature": ("ft-subtabs", ["Feature List", "Feature Highlight"])}
     for path, (tabs_id, labels) in expected.items():
         tabs = _find(route(path, "", {})[0], tabs_id)
@@ -579,7 +610,11 @@ def test_tabs_split_their_views_into_subtabs(app, lf_app):
     assert [t.label for t in lf_tabs.children] == ["Overview", "Factor Highlight"] and lf_tabs.active_tab == "overview"
     # what a page opens with: the item the URL names, a named subtab, or the default
     assert _find(route("/groups", "?tab=enrichment", {})[0], "gr-subtabs").active_tab == "enrichment"
-    assert _find(route("/groups", "?group=group_1", {})[0], "gr-subtabs").active_tab == "viz"
+    assert _find(route("/groups", "?group=group_1", {})[0], "gr-subtabs").active_tab == "highlight"
+    assert _find(route("/groups", "", {})[0], "gr-subtabs").active_tab == "viz"
+    assert _find(route("/groups", "?tab=table", {})[0], "gr-subtabs").active_tab == "table"
+    assert _find(route("/terms", "?term=kegg_module%3A%3AM00001", {})[0], "tm-subtabs").active_tab == "highlight"
+    assert _find(route("/terms", "", {})[0], "tm-subtabs").active_tab == "table"
     assert _find(route("/terms", "?tab=coherence", {})[0], "tm-subtabs").active_tab == "coherence"
     assert _find(route("/terms", "?browse=kegg_module", {})[0], "tm-subtabs").active_tab == "table"
     assert _find(route("/feature", "", {})[0], "ft-subtabs").active_tab == "list"
@@ -589,10 +624,11 @@ def test_tabs_split_their_views_into_subtabs(app, lf_app):
     # and while it is open: a click that opens an item moves to the subtab that shows it
     gr, tm = _cb(app, "gr-subtabs.active_tab"), _cb(app, "tm-subtabs.active_tab")
     ft, lf = _cb(app, "ft-subtabs.active_tab"), _cb(lf_app, "lf-subtabs.active_tab")
-    assert gr("?group=group_2", "/groups") == "viz" and gr("", "/groups") is no_update_sentinel()
+    assert gr("?group=group_2", "/groups") == "highlight" and gr("", "/groups") is no_update_sentinel()
     assert gr("?group=group_2", "/terms") is no_update_sentinel()                 # another page's URL
-    assert tm("?term=kegg_module%3A%3AM00001", None, "/terms") == "table" and tm("", None, "/terms") is \
+    assert tm("?term=kegg_module%3A%3AM00001", None, "/terms") == "highlight" and tm("", None, "/terms") is \
         no_update_sentinel()
+    assert tm("?browse=kegg_module", None, "/terms") == "table"
     assert ft("?id=tx_g0f0", "/feature") == "highlight" and ft("", "/feature") == "list"
     assert lf("?factor=LF3", "/factors") == "highlight" and lf("", "/factors") is no_update_sentinel()
     # each leaderboard has its own "spanning data types" switch
@@ -670,7 +706,7 @@ def test_tabs_remember_state_and_dropdowns_start_with_a_list(app):
     color = next(d for d in found if d.id == "gr-color")
     chosen = next(d for d in found if d.id == "gr-color-groups")
     highlight = next(d for d in found if d.id == "gr-highlight")
-    assert color.value == "group" and chosen.value == [] and highlight.value == []
+    assert color.value == "dtype" and chosen.value == [] and highlight.value == []   # colour by data type first
     # search dropdowns open with a browsable list and readable labels for remembered values
     opts = b.default_options(["term", "feature"])
     assert len(opts) > 5 and opts[0]["value"].startswith("term:")
