@@ -239,7 +239,7 @@ The terms are the annotation terms after the term filters (`analysis.pathway_enr
 | `member_set`, `n_same_members` | Terms of one annotation type scored on exactly the same features are one test: `member_set` is the first such term (by ID), `n_same_members` how many share the features. |
 | `coherence_padj` | Benjamini–Hochberg within each annotation type, over these distinct feature sets. A term **co-varies more than random features** when it is below the FDR chosen in the explorer. |
 | `enrichment_n` | Grouped features (one per compound; HDBSCAN `noise` and WGCNA `grey` are not groups). |
-| `enrichment_group`, `enrichment_k` | The group where the term's grouped features are most concentrated (smallest hypergeometric tail, combined over data types), and its grouped features there. |
+| `enrichment_group`, `enrichment_k` | The group where the term's grouped features are most concentrated (smallest hypergeometric tail, combined over data types, among groups holding at least 2 of them), and its grouped features there. |
 | `enrichment_n_random`, `enrichment_p` | Random sets of grouped features drawn, and the min-p p-value over all groups. |
 | `enrichment_set`, `enrichment_n_same` | Terms with exactly the same grouped features, in any annotation type, are one test: the first such term (by annotation type, then ID), and how many share them. |
 | `enrichment_padj` | Benjamini–Hochberg **once across all annotation types**, over these distinct grouped feature sets. A term is **enriched** in `enrichment_group` when it is below the FDR chosen in the explorer. |
