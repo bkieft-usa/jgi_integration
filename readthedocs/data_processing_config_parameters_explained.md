@@ -10,6 +10,7 @@ This document describes the practical effect of each option in the **data proces
 
 ## Table of Contents
 - [Configuration](#configuration)
+- [Dataset Folder](#dataset-folder)
 - [Input State](#input-state)
 - [Annotation Columns](#annotation-columns)
 - [Metabolomics Method](#metabolomics-method)
@@ -24,18 +25,21 @@ This document describes the practical effect of each option in the **data proces
   - [Outlier Filter](#outlier-filter)
 - [Example Configuration](#example-configuration)
 - [Processing Order and Outputs](#outputs)
+- [Removed Keys](#removed-keys)
 
 ---
 
 ## Configuration <a id="configuration"></a>
 
-The workflow automatically generates a **data processing hash** based on the parameters in the config file. When you change any parameter (filtering thresholds, normalization methods, etc.), a new hash is generated, ensuring:
+The keys sit under `datasets.<dataset_name>` (`tx`, `mx`, `px`); only the datasets in `project.dataset_list` (`project.yml`) are run. The whole file is hashed: any change makes a new `Dataset_Processing--<hash>` folder and keeps earlier results (see [run.md](run.md#configuration-and-run-hashes)). [config_examples/data_processing.yml](../config_examples/data_processing.yml) is a complete example with comments.
 
-- Fresh calculations with new parameters
-- Preservation of previous results
-- No accidental mixing of results from different parameter sets
+Several blocks (`blank_filter`, `library_filter`, `compound_matching`, `imputation`) stop the run when they contain a key they do not know, so a misspelled key is never silently ignored.
 
-Example: Changing the filtering threshold (see below) will generate a new hash like `x9y8z7w6`, creating a new directory `Dataset_Processing--x9y8z7w6/`. All results generated with the new parameter set are saved in their own folder. To re-produce the exact results of the data processing steps again, use the configuration file path that was produced during the previous run.
+---
+
+## Dataset Folder <a id="dataset-folder"></a>
+
+`datasets.<dataset_name>.dataset_dir` (required) is the dataset's subfolder of `project.raw_data_path`: `transcriptomics`, `metabolomics` and `proteomics` in the example config. The folder layout and file names it must hold are in [setup.md](setup.md#input-directory-layout).
 
 ---
 
@@ -46,7 +50,7 @@ Example: Changing the filtering threshold (see below) will generate a new hash l
 | Value | Meaning |
 |-------|---------|
 | `raw` | Counts (`tx`), peak heights or areas (`mx`, depending on `datasets.mx.method`) or peak heights (`px`). Values must be non-negative and linear; negative or log-like values stop the run with an error. Non-integer `tx` counts (e.g. expected counts) are accepted with a warning. |
-| `prenormalized` | Already normalized and/or transformed. The scale is detected automatically (linear, log, or already feature-scaled) from the fraction of negative values and zeros, the value range, skewness, and whether features are centered with unit variance. The report is logged and written to `input_report.json` in the dataset output folder. Raw filters and sample normalization are never applied; a log transform is applied only if the data are detected as linear (`tx`: log2-CPM without re-normalization; `mx`/`px`: log2 with the non-detect floor). |
+| `prenormalized` | Already normalized and/or transformed. The scale is detected automatically, in this order: already feature-scaled when features are centered with unit variance; log when any value is negative; linear when all values are integers; log when the largest value is at most 40 and the skew below 3; otherwise linear. The report is logged and written to `input_report.json` in the dataset output folder. Raw filters and sample normalization are never applied; a log transform is applied only if the data are detected as linear (`tx`: log2-CPM without re-normalization; `mx`/`px`: log2 with the non-detect floor). |
 
 ---
 
@@ -100,7 +104,7 @@ datasets:
         C18: [0.5, 10]
 ```
 
-The rule was checked against the JGI filtering summaries of the standard tables (`*_peak-height-filtering-summary.csv`). Applied to the unfiltered `*_peak-height.csv` exports, it keeps exactly JGI's features in 3 of 8 tables and misses 1-9 features in four others; in one table (Bartley HILIC NEG) it misses 121 of 8,740 (1.4%). The difference comes from JGI's sample maximum, which for those features exceeds every value in the exported table. The C18 window ends at 10 min even for the 20-min C18-Lipid method, as in JGI's filter; widen it in `rt_window` to keep late-eluting lipids. The log reports the feature count after each step.
+Checked against JGI's filtering summaries of the standard tables, the rule keeps JGI's features exactly or misses a few (at most 1.4% of a table): for those features JGI's sample maximum exceeds every value in the exported table. The C18 window ends at 10 min even for the 20-min C18-Lipid method, as in JGI's filter; widen it in `rt_window` to keep late-eluting lipids. The log reports the feature count after each step.
 
 ---
 
@@ -174,11 +178,11 @@ Why: libraries sometimes record one compound under another name or tautomer, who
 
 `datasets.<dataset_name>.gff_quant_id`, `gff_annot_id` and `gff_feature_type` apply to `tx` and `px` datasets only.
 
-These two keys tell the pipeline which attribute in column 9 of the GFF3 file corresponds to the feature IDs used in each input file.  They are independent so that datasets where the quantitative data and the annotation files use different GFF attributes can be handled without any pre-processing.
+The first two keys name the attributes in column 9 of the GFF3 file that hold the feature IDs of each input file. They are independent, so the quantitative data and the annotation files can use different identifiers without any pre-processing. `gff_quant_id` also locates each gene on the genome for the explorer's genome context, so set it even when both files use the same identifiers.
 
 | Config key | Type | Default | Description |
 |------------|------|---------|-------------|
-| `gff_quant_id` | string | first column header of `counts.csv` / `peak-height.csv` | GFF9 attribute whose values appear as the **first column of the quantitative data file** (e.g. `counts.csv`). These values become the `transcriptome_id` entries in the annotation table and must match the feature IDs in the integrated data matrix. |
+| `gff_quant_id` | string | first column header of `counts.csv` / `peak-height.csv` | GFF9 attribute whose values appear as the **first column of the quantitative data file** (e.g. `counts.csv`). These values, prefixed `tx_`/`px_`, are the feature IDs of `annotation_table.csv` and of the integrated data. |
 | `gff_annot_id` | string | same as `gff_quant_id` | GFF9 attribute whose values appear as the **first column of the annotation files** (e.g. `*_annotation_table.tsv`). When this differs from `gff_quant_id`, the GFF3 is scanned to build a bridge that re-keys each annotation row to the corresponding quant-data identifier before the annotation table is written. |
 | `gff_feature_type` | string | blank (keep all rows) | Keep only GFF3 rows whose third column equals this value, so each feature is read once. Use the record type that carries the `gff_quant_id` attribute: usually `CDS` for bacteria, `gene` for algae, `mRNA` for plants. |
 
@@ -191,7 +195,7 @@ These two keys tell the pipeline which attribute in column 9 of the GFF3 file co
 | Counts use `Name`, annotations use `protein_id` | `Name` | `protein_id` |
 | Both files use the GFF `ID` attribute | `ID` | `ID` |
 
-When both keys are omitted the pipeline falls back to reading the first column header of the quantitative data file, which preserves the previous behaviour.
+When both keys are omitted, `gff_quant_id` is the first column header of the quantitative data file and `gff_annot_id` equals it. When the two differ, the run stops if there is no GFF3 file or its rows lack either attribute.
 
 ---
 
@@ -210,13 +214,13 @@ Raw filters (raw input only; each can be `null` to skip):
 
 ### Sample normalization, non-detects and log transform <a id="sample-normalization"></a>
 
-Applied by `analysis.normalize_all_datasets()`.
+Applied by the `normalize` stage.
 
 | Config key | Type | Default | Description |
 |------------|------|---------|-------------|
 | `normalization_method` | string | `auto` | Raw input only. `auto` uses median-of-ratios size factors for `tx` and probabilistic quotient normalization (PQN) for `mx`/`px` (`mx` is normalized separately for each configured chromatography/polarity combination). Other options: `median_of_ratios`, `pqn`, `median`, `tic`, `none`. |
 | `imputation` | mapping | see below | `mx`/`px` only. The value given to non-detected values (see below). |
-| `recenter_samples` | boolean | `false` | Prenormalized input only; setting it to `true` for raw input stops the run with an error (raw input is already sample-normalized). Shifts each sample so that the medians of its detected values are equal on the log scale, separately for each `mx` chromatography/polarity combination. A warning is logged when sample medians differ by more than one log2 unit and recentering is off. |
+| `recenter_samples` | boolean | `false` | Prenormalized input only; setting it to `true` for raw input stops the run with an error (raw input is already sample-normalized). Shifts each sample so that the medians of its detected values are equal on the log scale, separately for each `mx` chromatography/polarity combination. For prenormalized input, a warning is logged when sample medians differ by more than one log2 unit and recentering is off. |
 
 **Transcriptomics (`tx`).** Raw counts are converted to log2 counts per million as defined by voom (Law et al. 2014):
 
@@ -238,8 +242,6 @@ Applied by `analysis.normalize_all_datasets()`.
 | `method` | string | `min_fraction` | The only method: a fraction of the table's lowest detected value. |
 | `fraction` | number in (0, 1] | `2/3` | The fraction of the lowest detected value given to non-detects. Leave blank for the default. |
 
-The MinProb keys of earlier versions (`q`, `tune_sigma`, `seed`, `method: minprob`) were removed; a config that still has them stops with a message naming the new block.
-
 `detected_mask.csv` records which values were observed (`1`) and which were not detected and set to the floor (`0`). Prenormalized data detected as log or feature-scaled are passed through unchanged.
 
 ### Outlier Filter <a id="outlier-filter"></a>
@@ -250,13 +252,13 @@ For each feature, each sample's residual from its replicate group's mean, `e_j =
 
 `r_j = e_j / (s * sqrt(1 - 1/m_j))`, with `s² = Σ e² / (n - k)`
 
-(*n* samples, *k* groups, *m_j* replicates in sample *j*'s group). It is tested on Student's *t* with *n* - *k* - 1 degrees of freedom, Bonferroni-corrected for the number of samples (the outlier test for a linear model, Cook & Weisberg 1982), and the feature is removed when that is significant at `alpha`. With a single group this is Grubbs' test (Grubbs 1969). The threshold adapts to the design, so about `alpha` of the features without an outlying replicate are removed, whatever the number of samples and groups. A group in which no replicate detected the feature is consistently absent and is not judged: its values sit at the detection floor (mx/px) or, for zero counts, a floor set by each sample's library size. A non-detected replicate in a group where the others were detected stays in and counts as a disagreement.
+(*n* samples, *k* groups, *m_j* replicates in sample *j*'s group). It is tested on Student's *t* with *n* - *k* - 1 degrees of freedom, Bonferroni-corrected for the number of replicates that have a group mate (the outlier test for a linear model, Cook & Weisberg 1982), and the feature is removed when that is significant at `alpha`. With a single group this is Grubbs' test (Grubbs 1969). The threshold adapts to the design, so about `alpha` of the features without an outlying replicate are removed, whatever the number of samples and groups. A group in which no replicate detected the feature is consistently absent and is not judged: its values sit at the detection floor (mx/px) or, for zero counts, a floor set by each sample's library size. A non-detected replicate in a group where the others were detected stays in and counts as a disagreement.
 
-When one sample is the outlying replicate of more than 20% of the removed features, a warning names it. That points to a problem with the whole sample (for example a size factor or library size far from its group mates), which shifts every feature in it; fix the sample's normalization or remove it from the link table rather than losing the features.
+With fewer than 2 residual degrees of freedom (too few replicates) the filter removes nothing and logs a warning. When one sample is the outlying replicate of more than 20% of the removed features (and at least 20 features are removed), a warning names it. That points to a problem with the whole sample (for example a size factor or library size far from its group mates), which shifts every feature in it; fix the sample's normalization or remove it from the link table rather than losing the features.
 
 What it does not remove:
 
-- **Features that are noisy in every replicate alike.** The statistic is a ratio of residuals, so it does not depend on how large the replicate spread is. The tests already weigh each feature by its spread; removing features *because* of their spread would make the tests too optimistic (this is why `replicate_handling`, a within-group SD filter, was removed).
+- **Features that are noisy in every replicate alike.** The statistic is a ratio of residuals, so it does not depend on how large the replicate spread is. The tests already weigh each feature by its spread; removing features *because* of their spread would make the tests too optimistic.
 - **Real differences between groups.** A difference between groups moves the group means, not the residuals, so the filter cannot remove a feature for it, and a group with a single sample is never judged (it has no replicates to compare with).
 
 Because it reads only the residuals from the group means, the filter is independent of the tests of those means and leaves their false-positive rate unchanged (Bourgon *et al.* 2010). There is no low-variance filter: it would make the tests too optimistic with few replicates, and grouping already uses only the most variable features (`analysis.feature_selection`).
@@ -270,7 +272,7 @@ Because it reads only the residuals from the group means, the filter is independ
 
 ## Example Configuration <a id="example-configuration"></a>
 
-A minimal `datasets` block for a transcriptomics dataset (`tx`). The same structure applies to `px` (the `px` dataset uses the same annotation files and formats as `tx`). `mx` does not use GFF identifier fields.
+A `datasets` block for transcriptomics (`tx`) and proteomics (`px`), which use the same annotation files and formats. `mx` does not use the GFF identifier fields; its keys are in the sections above.
 
 ```yaml
 datasets:
@@ -280,6 +282,9 @@ datasets:
     gff_quant_id: locus_tag   # GFF9 attribute matching the first column of counts.csv
     gff_annot_id: locus_tag   # GFF9 attribute matching the first column of annotation files
     gff_feature_type: CDS     # GFF3 record type carrying these attributes
+    annotation_columns:
+      ec_number_col: EC       # required
+      kegg_id_col: KEGG_ko    # optional
     normalization_parameters:
       filtering:
         presence_min_percent: 20
@@ -297,6 +302,8 @@ datasets:
     gff_quant_id: locus_tag   # GFF9 attribute matching the first column of peak-height.csv
     gff_annot_id: protein_id  # GFF9 attribute matching the first column of annotation files
     gff_feature_type: CDS     # GFF3 record type carrying these attributes
+    annotation_columns:
+      ec_number_col: EC
     normalization_parameters:
       filtering:
         presence_min_percent: 20
@@ -316,11 +323,22 @@ datasets:
 
 ## Processing Order and Outputs <a id="outputs"></a>
 
-| Step | Notebook call | Output file |
-|------|---------------|-------------|
-| Raw filters | `analysis.filter_all_datasets()` | `filtered_data.csv` |
-| Normalize, log2 (tx: log2-CPM; mx/px: non-detects at 2/3 of the table minimum) | `analysis.normalize_all_datasets()` | `normalized_data.csv`, `detected_mask.csv`, `log_data.csv`, `effective_library_size.csv` (raw tx only) |
-| Outlier filter | `analysis.outlier_filter_all_datasets()` | `outlier_filtered_data.csv` |
-| Representation | `analysis.scale_all_datasets()` | `scaled_data_paired.csv` or `scaled_data_unpaired.csv` |
+| Stage | Output files |
+|-------|--------------|
+| (setup) Load raw data and annotations | `raw_data.csv`, `annotation_table.csv`, and `molecular_network.csv` (mx) or `gene_coordinates.csv` (tx/px) |
+| `link` | `linked_data.csv` |
+| `filter` | `input_report.json`, `filtered_data.csv` |
+| `normalize` (tx: log2-CPM; mx/px: non-detects at a fraction of the table minimum, then log2) | `normalized_data.csv`, `detected_mask.csv`, `log_data.csv`, `effective_library_size.csv` (raw tx only) |
+| `outlier_filter` | `outlier_filtered_data.csv` |
+| `scale` | `scaled_data_paired.csv` or `scaled_data_unpaired.csv` |
 
-The representation is per-feature z-scores across samples (`paired`) or per-feature z-scored condition medians (`unpaired`, which requires at least 4 conditions and warns below 8), chosen by `analysis.replicate_pairing`. All files are written to `Dataset_Processing--<D>/<dataset_dir>/`; rows are feature IDs and columns are the linked sample names (`unique_group`).
+The stage names also work with `jgi-integrate run --start-at`, `--stop-after` and `--skip` ([run.md](run.md#option-b-the-command-line)). The scaled representation is per-feature z-scores across samples (`paired`) or per-feature z-scored condition medians (`unpaired`, which requires at least 4 conditions and warns below 8), chosen by `analysis.replicate_pairing`. All files are written to `Dataset_Processing--<D>/<dataset_dir>/`; rows are feature IDs, and columns are the linked sample names (`unique_group`), or the `group` labels in `scaled_data_unpaired.csv`. [output_files_explained.md](output_files_explained.md#4-per-dataset-files-dataset_processing--ddataset) describes each file.
+
+---
+
+## Removed Keys <a id="removed-keys"></a>
+
+These keys of earlier versions stop the run with a message saying what replaced them; delete them from the config:
+
+- `normalization_parameters.replicate_handling` (a within-group SD filter; use `outlier_filter`), `devariancing` (a variance filter), `transformation_method` and `pseudocount` (the transform is fixed: voom log2-CPM for counts, log2 with a non-detect floor for mx/px).
+- In `imputation` (mx/px), the MinProb keys `q`, `tune_sigma`, `seed` and `method: minprob` (use `fraction`).

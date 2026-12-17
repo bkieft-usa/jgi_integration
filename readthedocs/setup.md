@@ -59,21 +59,21 @@ Sample metadata comes only from the link table (see [Metadata Link Table](#metad
 
 ## **Transcriptomics Input**
 
-The current workflow reads `raw_data/<tx dataset_dir>/counts.csv` as a comma-separated file. Its first column contains gene identifiers; all remaining columns are numeric sample counts. The workflow renames the first column to `GeneID` and adds the `tx_` prefix to IDs that do not already have it. Sample-column names are the raw TX sample names used in the link table.
+The current workflow reads `raw_data/<tx dataset_dir>/counts.csv` as a comma-separated file. Its first column contains gene identifiers; all remaining columns are numeric sample counts. The workflow adds the `tx_` prefix to IDs that do not already have it. Sample-column names are the raw TX sample names used in the link table.
 
 ### **Transcript Annotation Files by Origin**
 
-All annotation tables are tab-separated (`.tsv`) and must be placed directly in the transcriptomics raw-data directory. At least one supported annotation table is required. The first column header in every annotation table must exactly match the first column header in `counts.csv`; its values must use the same identifiers. Set `datasets.tx.gff_quant_id` (and `gff_annot_id`) in `config/data_processing.yml` to the GFF3 attribute holding those identifiers.
+The workflow reads every tab-separated file whose name ends in `_annotation_table.tsv` placed directly in the transcriptomics raw-data directory, and keeps all of its columns. At least one is required. The first column of each table holds the gene identifiers; its header does not matter (the workflow renames it). Set `datasets.tx.gff_quant_id` in `config/data_processing.yml` to the GFF3 attribute holding the identifiers of `counts.csv`, and `gff_annot_id` to the attribute holding those of the annotation tables. When they are the same identifiers, set both to the same attribute; when they differ (e.g. protein IDs in the annotations, gene IDs in the counts), the GFF3 file links them (see below).
 
 Set `datasets.tx.gff_feature_type` to the GFF3 record type (third column) that carries that attribute, so each feature is read once: usually `CDS` for bacteria, `gene` for algae, and `mRNA` for plants. Metagenome annotation processing is not implemented.
 
-| Origin / typical `gff_feature_type` | Supported annotation files and required source columns | GFF3 mapping |
+| Origin / typical `gff_feature_type` | Typical JGI annotation files and their columns | GFF3 mapping |
 |---|---|---|
-| Bacteria / `CDS` | Filenames containing `cog_annotation_table`: the counts identifier, `cog_id`, `cog_name`; `ipr_annotation_table`: the counts identifier, `iprid`, `iprdesc`, `go_info`; `kegg_annotation_table`: the counts identifier, `ko_id`, `ko_name`; `pfam_annotation_table`: the counts identifier, `pfam_id`, `pfam_name`; `tigrfam_annotation_table`: the counts identifier, `tigrfam_id`, `tigrfam_name`. | The selected identifier attribute must be on GFF3 `CDS` records; the GFF3 `product` is the fallback gene name. |
-| Algal / `gene` | `go_annotation_table`: the counts identifier, `gotermId`, `goName`, `gotermType`, `goAcc`; `ipr_annotation_table`: the counts identifier, `iprId`, `iprDesc`; `kegg_annotation_table`: the counts identifier, `ecNum`, `definition`; `kog_annotation_table`: the counts identifier, `kogid`, `kogdefline`. | The selected identifier attribute must be on GFF3 `gene` records; the GFF3 `product_name` is the fallback gene name. |
-| Plant / `mRNA` | `kegg_annotation_table.tsv` with the counts identifier as its first column; optional annotation columns include `Pfam`, `Panther`, `KOG`, `KEGG/ec`, `KO`, `GO`, `Best-hit-arabi-name`, `arabi-symbol`, and `arabi-defline`. | The selected identifier attribute must be on GFF3 `mRNA` records; the annotation table's `arabi-defline` usually names the gene. |
+| Bacteria / `CDS` | Filenames containing `cog_annotation_table`: the identifier, `cog_id`, `cog_name`; `ipr_annotation_table`: the identifier, `iprid`, `iprdesc`, `go_info`; `kegg_annotation_table`: the identifier, `ko_id`, `ko_name`; `pfam_annotation_table`: the identifier, `pfam_id`, `pfam_name`; `tigrfam_annotation_table`: the identifier, `tigrfam_id`, `tigrfam_name`. | The selected identifier attribute must be on GFF3 `CDS` records; the GFF3 `product` is the fallback gene name. |
+| Algal / `gene` | `go_annotation_table`: the identifier, `gotermId`, `goName`, `gotermType`, `goAcc`; `ipr_annotation_table`: the identifier, `iprId`, `iprDesc`; `kegg_annotation_table`: the identifier, `ecNum`, `definition`; `kog_annotation_table`: the identifier, `kogid`, `kogdefline`. | The selected identifier attribute must be on GFF3 `gene` records; the GFF3 `product_name` is the fallback gene name. |
+| Plant / `mRNA` | `kegg_annotation_table.tsv` with the identifier as its first column; optional annotation columns include `Pfam`, `Panther`, `KOG`, `KEGG/ec`, `KO`, `GO`, `Best-hit-arabi-name`, `arabi-symbol`, and `arabi-defline`. | The selected identifier attribute must be on GFF3 `mRNA` records; the annotation table's `arabi-defline` usually names the gene. |
 
-Keep the remaining organism-specific source headers shown above. Do not retain a leading `#` on the identifier header unless the `counts.csv` first-column header and the GFF3 attribute use that exact name. The annotation pipeline validates that annotation transcript IDs overlap the IDs in the counts table; mismatched identifiers can stop dataset creation.
+Keep the other column headers as delivered: the workflow recognizes annotation types (GO, InterPro, KOG, KO, ...) and gene names by them, and `annotation_columns` names the EC and KO columns (see [data processing parameters](data_processing_config_parameters_explained.md#annotation-columns)). The log reports how many `counts.csv` identifiers have annotations; it warns when fewer than half do, and the run stops when none do.
 
 ### **GFF3 File**
 
@@ -151,17 +151,17 @@ Without these files the run logs their absence and continues.
 
 ## **Proteomics Input (optional)**
 
-The `px` dataset uses `raw_data/<px dataset_dir>/peak-height.csv` (default `dataset_dir: proteomics`) with the same layout as the other tables: first column is the protein/feature ID, remaining columns are samples. Annotation files and formats are identical to the transcriptomics ones (see above), including `gff_quant_id`, `gff_annot_id` and `gff_feature_type` in the `px` block; the first column header of each annotation file must equal the first column header of `peak-height.csv`. Add a `px` column to the link table and a `px` block to `data_processing.yml`, then create the dataset with `objs.PX(project)`.
+The `px` dataset uses `raw_data/<px dataset_dir>/peak-height.csv` (default `dataset_dir: proteomics`) with the same layout as the other tables: first column is the protein/feature ID, remaining columns are samples. Annotation files and formats are identical to the transcriptomics ones (see above), including `gff_quant_id`, `gff_annot_id` and `gff_feature_type` in the `px` block; the first column header of each annotation file must equal the first column header of `peak-height.csv`. Add a `px` column to the link table, a `px` block to `data_processing.yml`, and `px` to `project.dataset_list` in `project.yml`.
 
 ## **Metadata Link Table**
 
 Set `project.link_table` in `config/project.yml` to the master table, normally `/home/jovyan/work/input_data/link_table.csv`. This CSV/TSV maps raw sample names from each quantitative table to a shared sample name. Use dataset names (`tx`, `mx`) as the column headers, not the raw-data folder names.
 
 ```csv
-unique_group,tx,mx,treatment,timepoint
-sample_01,library_001,study_01,control,day0
-sample_02,library_002,study_02,treated,day0
-sample_03,library_003,,control,day7
+unique_group,tx,mx,group,treatment,timepoint
+sample_01,library_001,study_01,control-day0,control,day0
+sample_02,library_002,study_02,treated-day0,treated,day0
+sample_03,library_003,,control-day7,control,day7
 ```
 
 Requirements:
@@ -170,10 +170,11 @@ Requirements:
 - Include a `unique_group` column with the shared sample name. Every row must have a nonblank `unique_group`.
 - Put the raw quantitative-table sample identifier in the dataset column. It must exactly match a sample header after the loader's normalization described above. For MX, this normally means omitting `.mzML` and ` Peak height` (standard) or ` Peak area` (everything_bagel); the same link-table column serves both methods when the runs are the same.
 - Leave a dataset cell blank when that shared sample is absent from that datatype. A raw sample name may appear only once in each dataset column.
-- Optional bookkeeping columns: `group` (the condition label, a combination of the metadata columns, e.g. `pH7-AM-Day1`; required when `analysis.replicate_pairing` is `unpaired`) and `replicate` (the replicate number). They label, align and colour samples but are not tested as factors unless `user_settings.design` names them, for example `block: [treatment, replicate]`.
+- Include a `group` column: the condition label of each sample, a combination of the metadata columns (e.g. `pH7-AM-Day1`), shared by the replicates of one condition. The outlier filter compares replicates within a group, and `unpaired` runs summarize each group.
+- Optionally include a `replicate` column (the replicate number). `group` and `replicate` label, align and colour samples but are not tested as factors unless `user_settings.design` names them, for example `block: [treatment, replicate]`.
 - Remaining columns are sample categories/metadata. Include every variable of the experiment (treatment, time...). Describe the experimental design (factors, repeated-measures block, contrasts) in `user_settings.design` in `project.yml`; see `project_config_parameters_explained.md`.
 
-The link table is what renames raw data sample columns to shared names and aligns the datasets. With overlap-only integration enabled, shared names must overlap across the datasets to be integrated.
+The link table renames each dataset's sample columns to the shared names and aligns the datasets. Only samples present in every dataset are kept: a row with a blank dataset cell (`sample_03` above) is left out of the whole run.
 
 ## **Configuration Paths**
 
@@ -211,7 +212,7 @@ cd /path/to/project_data/input_data
 ./start.command
 ```
 
-`start.command` starts Docker Desktop if it is not running, downloads the newest image (`ghcr.io/bkieft-usa/jgi-integration:latest`; Docker picks the build for your computer's CPU), starts the container and opens JupyterLab in your browser. If no tab opens, copy the link it prints into your browser.
+`start.command` starts Docker Desktop if it is not running (macOS), downloads the newest image (`ghcr.io/bkieft-usa/jgi-integration:latest`; Docker picks the build for your computer's CPU), starts the container and opens JupyterLab in your browser. If no tab opens, copy the link it prints into your browser.
 
 Leave the `start.command` window open while you work. To finish, press **Ctrl+C** in that window, or close it; either stops the container. Your files in `input_data` and `output_data` are kept.
 
@@ -233,19 +234,13 @@ Run the tests in it with your checkout mounted: `docker run --rm -v "$PWD":/home
 
 **Releasing.** `.github/workflows/docker-image.yml` builds `docker/Dockerfile` for linux/amd64 and linux/arm64 on every push to `main` and publishes it as `:latest` and `:sha-<commit>`. Pushing a git tag `vX.Y.Z` also publishes `:X.Y.Z` and `:X.Y`. The image contains the code of the commit that was pushed, and each run's `run_manifest.json` records that commit. The Python base image is pinned by digest at the top of `docker/Dockerfile`, so a release that changes only code changes only the small code layer, and users download just that; update the digest on purpose (the Dockerfile says how), knowing that users then download the whole image (about 0.5 GB) again. Images are published to GitHub Container Registry (`ghcr.io/bkieft-usa/jgi-integration`) with the workflow's built-in token, so no secrets are needed. The package must be public so users can pull it without logging in; set this once on the package page under **Package settings → Change visibility**.
 
-**Packaging a project for users.** Users need only the `project_data` folder; the code comes with the image. In `input_data/`, put a real copy (not a symlink) of `docker/start.command`, executable, and `docker/docker-compose.example.yml` renamed `docker-compose.yml`. Archive it as `.tar.gz`, which keeps `start.command` executable (`-h` stores the files that symlinks point to):
-
-```sh
-tar -czhf <project>_project_data.tar.gz project_data
-```
-
-Everything in the folder is included, so package a clean copy: without `input_data/dev/` and with an empty `output_data/`. To send a project with finished example runs to a collaborator on a Mac, follow [share_guide.md](share_guide.md).
+**Packaging a project for users.** Users need only the `project_data` folder; the code comes with the image. Its `input_data/` must hold real copies (not symlinks) of `docker/start.command`, executable, and `docker/docker-compose.example.yml` renamed `docker-compose.yml`, and no `input_data/dev/`. [share_guide.md](share_guide.md) shows how to make that clean copy, pin the image version, and zip it, with or without finished example runs.
 
 ## **Step 3: Generate the Results**
 
 Everything below happens inside JupyterLab. Choose **one** of the two ways; both run the same code and give identical results.
 
-**Option A: the notebook.** Open `workflow.ipynb` and run all cells, following [run.md](run.md). Figures are shown inline as each stage finishes.
+**Option A: the notebook.** Open `workflow.ipynb` and run all cells (see [run.md](run.md#option-a-the-notebook)). Figures are shown inline as each stage finishes.
 
 **Option B: the terminal.** Open a terminal in JupyterLab (**File → New → Terminal**) and run:
 
@@ -253,7 +248,7 @@ Everything below happens inside JupyterLab. Choose **one** of the two ways; both
 jgi-integrate run
 ```
 
-This runs every stage without showing figures (they are saved to `output_data`), using the settings in `input_data/config`. You can run it from any folder. When it finishes, it prints the command to explore the run. See [cli.md](cli.md) for partial runs, resuming a run, and running on an HPC cluster or under slurm.
+This runs every stage without showing figures (they are saved to `output_data`), using the settings in `input_data/config`. You can run it from any folder. When it finishes, it prints the command to explore the run. See [run.md](run.md) for partial runs, resuming a run, and running on an HPC cluster or under slurm.
 
 Either way, the last stage precomputes everything the explorer needs into the run's `explorer/` folder.
 

@@ -1,28 +1,46 @@
-# User Settings Parameters Explained
+# Project Configuration Reference
 
-This document describes the practical effect of each option in the **user_settings** section of the integration workflow configuration file (`/input_data/config/project.yml`).  
-These settings define the project name and the experimental design that every test in the explorer uses.
+This document describes the options in the project configuration file (`input_data/config/project.yml`): the datasets and paths of the project (`project`), its name, and the experimental design that every test in the explorer uses (`user_settings`).
+
+`project.yml` is not part of any run hash. Editing the `design` only rebuilds the explorer's tests of a run; it never starts a new Analysis run. Editing the link table or `dataset_list` does not change the hashes either, so outputs that already exist for the same settings are reused: after such a change, re-run with `jgi-integrate run --overwrite` (see [run.md](run.md)).
 
 ---
 
 ## Table of Contents
-- [Project Name](#project-name)  
-- [Experimental Design](#design)  
-- [Example Configuration](#example-configuration)  
+- [Project](#project)
+- [Project Name](#project-name)
+- [Experimental Design](#design)
+- [Example Configuration](#example-configuration)
+
+---
+
+## Project <a id="project"></a>
+
+All keys are required.
+
+| Config key | Description |
+|------------|-------------|
+| `project.dataset_list` | The datasets to run: `tx` (transcriptomics), `mx` (metabolomics), `px` (proteomics). Each needs a block in `data_processing.yml` and a column in the link table. |
+| `project.PI_name`, `project.proposal_ID` | The principal investigator and the JGI proposal. They identify the project and are not used in the analysis. |
+| `project.results_path` | Folder for all results, normally `/home/jovyan/work/output_data` (the container path of `project_data/output_data`). Results go to `<results_path>/<project_name>/`, and downloaded reference files (KEGG, GO, ModelSEED) to `<results_path>/cache/`. |
+| `project.raw_data_path` | Folder holding one subfolder per dataset (its `dataset_dir`), normally `/home/jovyan/work/input_data/raw_data`. See [setup.md](setup.md#input-directory-layout). |
+| `project.link_table` | The link table (CSV or TSV) that maps each dataset's raw sample names to shared sample names and holds the sample metadata, normally `/home/jovyan/work/input_data/link_table.csv`. See [setup.md](setup.md#metadata-link-table). |
+
+The paths are paths inside the container, so they work on any computer that runs it.
 
 ---
 
 ## Project Name <a id="project-name"></a>
 
-| Config key                     | Type   | Default | Description |
-|--------------------------------|--------|---------|-------------|
-| `project_name`   | string | *auto‑generated* | Short name for the project. Used as the top‑level directory for storing all results (e.g., `project_data/output_data/<project_name>/`). If omitted, a default name is built from the PI name, JGI proposal ID, and a keyword supplied by the data analyst. |
+| Config key | Type | Description |
+|------------|------|-------------|
+| `user_settings.project_name` | string | Required. Name of the project's results folder (`<results_path>/<project_name>/`), e.g. `Smith_123456_Rice` (PI, proposal ID and a keyword). |
 
 ---
 
 ## Experimental Design <a id="design"></a>
 
-`user_settings.design` describes how the samples were produced, so that the explorer tests each feature, data-driven group and annotation term against the metadata with a model that matches the experiment. It is optional. `project.yml` is not part of any run hash: editing the design only rebuilds the explorer bundle; it never starts a new Analysis run.
+`user_settings.design` describes how the samples were produced, so that the explorer tests each feature, Data Group, Knowledge Group and latent factor against the metadata with a model that matches the experiment. It is optional.
 
 | Config key | Type | Default | Description |
 |------------|------|---------|-------------|

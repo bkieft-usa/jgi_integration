@@ -4,7 +4,7 @@
 
 This guide is for the analyst who packages a finished project for a collaborator on a Mac (Apple silicon or Intel). You send one zip file of the project's `project_data` folder. It holds the raw data, the configuration, the launcher (`start.command`), and the example runs in `output_data`. The collaborator installs Docker Desktop, unzips the folder, and runs `./start.command` in Terminal. The workflow code comes with the Docker image, so they do not need this repository, Python, or Git.
 
-Send the collaborator the download link and [collaborator_guide.md](collaborator_guide.md), their step-by-step instructions.
+Send the collaborator the download link and [user_guide.md](user_guide.md), their step-by-step instructions.
 
 The commands use the Calhoun project (`Calhoun_503256_Porphyridium`) as the example. For another project, replace that name.
 
@@ -18,14 +18,14 @@ The collaborator's computer downloads the workflow code as the published image `
 2. Tag a release and push the tag (use the next unused version number):
 
    ```sh
-   cd /Users/BKieft/Integration/jgi_integration
+   cd /path/to/jgi_integration
    git tag v1.0.0
    git push origin v1.0.0
    ```
 
 3. On GitHub, open the repository's **Actions** tab. Wait until the image workflow for the tag shows a green check. That run publishes the images `:1.0.0` and `:1.0` for both Apple silicon (arm64) and Intel (amd64).
 
-**Optional:** rerun the example runs with the released image (`tag=1.0.0 ./start.command`, then `jgi-integrate run --overwrite` with each run's configs). Each run's `run_manifest.json` then records the commit that made it. Runs made with the `:dev` image record no commit (`"git_sha": null`).
+**Optional:** rerun the example runs with the released image (`tag=1.0.0 ./start.command`, then `jgi-integrate run -d <D> -a <A> --overwrite` for each run). Each run's `run_manifest.json` then records the commit that made it. Runs made with the `:dev` image record no commit (`"git_sha": null`).
 
 ## **Step 2: Make a clean copy of the project folder**
 
@@ -33,7 +33,7 @@ Package a copy, never your working folder. The copy leaves out your developer fi
 
 ```sh
 mkdir -p ~/share_staging
-cd /Users/BKieft/Integration/projects/Calhoun_503256_Porphyridium
+cd /path/to/projects/Calhoun_503256_Porphyridium
 ditto --norsrc --noextattr --noacl project_data ~/share_staging/project_data
 rm -rf ~/share_staging/project_data/input_data/dev
 find ~/share_staging/project_data -name .DS_Store -delete
@@ -81,7 +81,7 @@ Test the zip the same way the collaborator will use it:
 
 1. Finish your own work first. `start.command` replaces any running container named `jgi-integration` and needs ports 8888 and 8050.
 2. Unzip into a new folder: `mkdir ~/share_test && ditto -x -k ~/share_staging/Calhoun_503256_Porphyridium_project_data.zip ~/share_test`.
-3. Follow Steps 3 and 4 of [collaborator_guide.md](collaborator_guide.md), with `~/share_test/project_data` in place of `~/JGI/project_data`. Check that each example run opens in the explorer within seconds. If the explorer logs "building it now", the copy is out of step with the image (see Step 1).
+3. Follow Steps 3 and 4 of [user_guide.md](user_guide.md), with `~/share_test/project_data` in place of `~/JGI-Integration/project_data`. Check that each example run opens in the explorer within seconds. If the explorer logs "building it now", the copy is out of step with the image (see Step 1).
 4. Stop the container (**Ctrl+C**), then delete `~/share_test`.
 
 ## **Step 6: Send it**
@@ -89,8 +89,8 @@ Test the zip the same way the collaborator will use it:
 The zip is too large for email. Upload it to a file-sharing service (Box, Google Drive, or Dropbox), and send the collaborator:
 
 - the download link,
-- [collaborator_guide.md](collaborator_guide.md),
+- [user_guide.md](user_guide.md),
 - the hashes of the example runs, so they know which runs are the examples (`jgi-integrate list` also shows them),
-- if they will make their own runs: `run.md`, `analysis_config_parameters_explained.md`, and `explorer.md` from `readthedocs/`.
+- the `readthedocs/` guides (send the folder: they link to each other). `explorer.md` and `output_files_explained.md` explain the explorer and the result files; `run.md` and the three `*_config_parameters_explained.md` references are for their own runs.
 
 The zip contains unpublished raw data, so share it only as your project's data agreement allows.

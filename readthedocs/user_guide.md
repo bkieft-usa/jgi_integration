@@ -4,7 +4,7 @@
 
 You have received a zip file named like `pi-name_jgi-project_keyword_project_data.zip`. It contains the data, the analysis settings, and finished example analyses that you can open in an interactive explorer in your web browser. You need one program: Docker Desktop. The workflow itself downloads automatically the first time you start it. It runs on Unix (Linux, Mac) machines with Apple silicon or Intel processors.
 
-You will need at least 2 GB of free disk space, and internet access the first time you start the workflow.
+You will need up to 3 GB of free disk space, and internet access the first time you start the workflow.
 
 ## **Step 1: Install Docker Desktop**
 
@@ -48,13 +48,13 @@ The launcher then does three things:
 2. It downloads the workflow as a Docker image (about 0.5 GB). *Note: The first time you run the start command it will take several minutes; later starts will only check for software updates.*
 3. It starts the workflow and automatically opens **JupyterLab** in your web browser.
 
-**Leave this CLI window open while you work.** To stop the workflow, press **Ctrl+C** in it, or close the terminal window.
+**Leave this CLI window open while you work.** To stop the workflow, press **Ctrl+C** in it, or close the CLI window.
 
 If no browser tab opens, copy the link printed in CLI output into your browser. The link starts with `http://127.0.0.1:8888/lab?token=`.
 
 ## **Step 4: Open the example runs in the explorer**
 
-1. In JupyterLab, click the **Terminal** icon in the launch tab or select **File → New → Terminal**.
+1. In JupyterLab, click the **Terminal** icon in the launch tab (under **Other**) or select **File → New → Terminal**.
 2. List the example (parameter default) runs provided in the zip by executing this command in the JupyterLab Terminal:
 
    ```bash
@@ -110,7 +110,7 @@ The `project_data` folder on your computer is mounted to the Docker container ru
 | *"Docker is not installed"* | Install Docker Desktop (Step 1). It must be in the **Applications** folder on a Mac. If you are using a Linux machine, ensure Docker Desktop is running (the launcher may not be able to find it for auto starting). |
 | *"Docker is not running"* or *"could not start Docker Desktop"* | Open Docker Desktop from Applications, wait until it says the engine is running, then run `./start.command` again. |
 | *"port 8888 (or 8050) is already in use"* | Another JupyterLab, an earlier `start.command` window, or another application using those ports is still running. Close it (or quit the other Jupyter program), then try again. Restarting your computer also clears them. |
-| *"denied"* or *"unauthorized"* while downloading during the first `start.command` | The launcher pulls the workflow image from Docker Hub, so Docker may be using an old saved login that is invalid. The image is public, so in a local CLI run `docker logout ghcr.io`, then try again. |
+| *"denied"* or *"unauthorized"* while downloading during the first `start.command` | The launcher pulls the workflow image from GitHub Container Registry, so an old saved login might be that is invalid. The image is public, so in a local CLI run `docker logout ghcr.io`, then try again. |
 | No browser tab automatically opens using `start.command` | Copy the `http://127.0.0.1:8888/lab?token=…` link from the local CLI into your browser. |
 | *"Address already in use"* from `jgi-integrate explore` | An explorer is already running. Press **Ctrl+C** in the JupyerLab terminal where it runs. |
 | The explorer says it is building its data | The run's data changed or came from another workflow version. Wait a few minutes and scan for errors, otherwise it opens when the data rebuild is done. |
