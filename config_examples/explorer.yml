@@ -1,7 +1,7 @@
 # Optional settings for the explorer bundle (jgi-integrate build-explorer / explore / run).
 # NOT part of the run hash: changing these never creates a new Analysis--<hash> folder.
 explorer:
-  min_set_size: 3             # smallest term/group that gets a set test (fry for groups, camera for terms): members in its data type, or in all data types for a joint test
+  min_set_size: 3             # smallest term/group that gets a set test (fry for groups, camera for terms): members in its data type, or in all data types for a joint test; also the smallest term for the coherence and enrichment tests
   fdr: 0.05                   # default false discovery rate shown in the explorer
   network_k: 5                # neighbours per feature in the derived network (methods without edges)
   adduct_rt_tol: 0.1          # minutes; co-elution window for adduct/isotope flags
@@ -9,6 +9,6 @@ explorer:
   adduct_min_r: 0.9           # minimum correlation across samples for adduct/isotope flags
   condition_specific_rate: 0.8  # "condition-specific detection": detected in >= this share of one condition, absent in another
   genomic_window: 10          # genes either side: genome neighbours of tx/px features (context) and the locus view
-  seed: 0                     # layouts, embeddings and the member sample of large terms in Discover Relationships are reproducible
+  seed: 0                     # layouts, embeddings, the random sets of the coherence and enrichment tests, and the member sample of large baits in Discover Relationships
 # The experimental design (factors, block, contrasts) is user_settings.design in project.yml; the
 # Knowledge Group filters (global maps, very broad terms) are analysis.pathway_enrichment in analysis.yml.

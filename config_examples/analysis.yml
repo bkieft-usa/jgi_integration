@@ -11,7 +11,7 @@ analysis:
       seed: 0                     # random seed for Louvain/Leiden (network_modules, leiden_knn), pynndescent and NMF restarts
 
       ###   network_modules         # Pearson/Spearman correlation → graph → Louvain/Leiden community detection.
-      corr_method: pearson        # pearson | spearman
+      corr_method: pearson        # pearson | spearman | cosine | centered_cosine | bicor | dcor | sparse_partial
       corr_cutoff: 0.9            # minimum |correlation| to draw an edge
       keep_negative: false        # include anti-correlated edges (Louvain/Leiden then use |r| as the edge weight)
       block_size: 500             # features per block for block-wise correlation
@@ -30,8 +30,8 @@ analysis:
 
       ###   hdbscan                   # HDBSCAN density-based clustering (no k required).
       metric: euclidean           # euclidean | correlation (precomputed)
-      min_cluster_size: 5           # minimum samples in a cluster (larger = more conservative)
-      min_samples: 3                # minimum samples in a neighborhood (larger = more conservative)
+      min_cluster_size: 5           # minimum features in a cluster (larger = more conservative)
+      min_samples: 3                # minimum neighbours of a core feature (larger = more conservative)
 
       ###   nmf                       # NMF on row-wise min–max scaled data; k chosen at the reconstruction-error elbow.
       k_min: 2                      # minimum number of components to evaluate (≥ 2 and < number of columns)
@@ -69,7 +69,7 @@ analysis:
   latent_factors:
     # Shared latent factors across data types (MOFA+), fitted to the features selected for grouping, one
     # view per data type, on the log scale with non-detected values left missing. Label-free; the explorer
-    # relates each factor to the design and tests which annotation terms load on it. Paired runs only.
+    # tests each factor against the design. Paired runs only.
     enabled: true
     n_factors: 15                 # starting number of factors; factors explaining too little are pruned
     max_features_per_view: 5000   # most variable selected features per data type (balances the data types)
@@ -92,4 +92,4 @@ analysis:
       - Human Diseases
       - Organismal Systems
       - Drug Development
-    require_genome_support: true      # keep a KEGG pathway/module/reaction only if >=1 tx/px gene (all annotated genes) links to it
+    require_genome_support: true      # keep a KEGG or ModelSEED term only if >=1 tx/px gene (all annotated genes) links to it

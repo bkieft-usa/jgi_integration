@@ -74,7 +74,7 @@ datasets:
         presence_min_percent: 20
         magnitude_min_mean: 1000
       normalization_method: auto # auto (px: pqn) | pqn | median | tic | median_of_ratios | none
-      imputation:                # non-detects (zeros, after normalization): set to a fraction of the lowest detected value of their table (each chromatography/polarity), then log2
+      imputation:                # non-detects (zeros, after normalization): set to a fraction of the lowest detected value of the table, then log2
         method: min_fraction     # the only method; one floor per table, no randomness
         fraction:                # blank = 2/3 (default); a number in (0, 1]
       recenter_samples: false
