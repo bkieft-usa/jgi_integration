@@ -8,8 +8,11 @@ fall together across samples?), which does not use the Data Groups at all.
 the number of the term's grouped features that fall in Data Group ``g`` would be hypergeometric,
 ``X_s ~ Hypergeom(N_s, K_s, n_gs)``, if Data Group membership were unrelated to the term. Each Data Group
 is scored by ``P(sum_s X_s >= k_g)``, the per-type distributions convolved, so a Data Group dominated by one
-data type does not look enriched for a term of that type. The term's statistic is the smallest score over
-the Data Groups, that of its best Data Group. The p-value compares it with random sets of grouped features
+data type does not look enriched for a term of that type. A Data Group holding fewer than ``MIN_K`` (2) of the
+term's grouped features scores 1: one feature in a Data Group is not concentration, and a lone feature in a
+small Data Group would otherwise score near zero (``P(X >= 1)`` is about ``n_g K / N``) and win the minimum,
+for the term and for most random sets alike, which drowns real concentration in a large Data Group. The
+term's statistic is the smallest score over the Data Groups, that of its best Data Group. The p-value compares it with random sets of grouped features
 with the term's number per data type, drawn from the grouped features carrying the same annotation type
 (min-p, Westfall & Young 1993). This accounts for looking at every Data Group, for their sizes and for their
 dependence. ``p = (1 + r) / (1 + n)``, with the sequential Monte Carlo of ``covariation`` (Phipson & Smyth
@@ -44,6 +47,7 @@ from tools.metadata import is_noise_label
 ENRICHMENT_COLUMNS = ["entity_id", "enrichment_n", "enrichment_group", "enrichment_k", "enrichment_n_random",
                       "enrichment_p", "enrichment_padj", "enrichment_set", "enrichment_n_same"]
 _RESULT = ["enrichment_group", "enrichment_k", "enrichment_n_random", "enrichment_p"]
+MIN_K = 2       # fewest of a term's grouped features in a Data Group that can make it concentrated there
 
 
 def stratified_tails(N: Dict[str, int], n_gs: Dict[str, np.ndarray], comp: Tuple[Tuple[str, int], ...]) -> np.ndarray:
@@ -56,8 +60,16 @@ def stratified_tails(N: Dict[str, int], n_gs: Dict[str, np.ndarray], comp: Tuple
     return np.minimum(1.0, np.cumsum(pmf[:, ::-1], axis=1)[:, ::-1])
 
 
+def concentration_scores(N: Dict[str, int], n_gs: Dict[str, np.ndarray], comp: Tuple[Tuple[str, int], ...]) -> np.ndarray:
+    """``stratified_tails`` with the scores of fewer than ``MIN_K`` features set to 1: the score of a Data Group
+    holding ``k`` of a term's grouped features, for ``k = 0..K``."""
+    T = stratified_tails(N, n_gs, comp)
+    T[:, :MIN_K] = 1.0
+    return T
+
+
 def _random_best(T: np.ndarray, rng, pools, comp, n_sets: int) -> np.ndarray:
-    """Sorted best-Data-Group scores (``T``: ``stratified_tails``) of ``n_sets`` random sets of composition
+    """Sorted best-Data-Group scores (``T``: ``concentration_scores``) of ``n_sets`` random sets of composition
     ``comp`` drawn from ``pools`` (Data Group codes of the grouped features, per data type)."""
     G, m = T.shape[0], sum(k for _, k in comp)
     step = max(1, cov._CHUNK_VALUES // max(m, G))
@@ -76,7 +88,9 @@ def term_enrichment(usable: pd.DataFrame, groups: pd.Series, min_grouped: int = 
     least ``min_grouped`` features in a Data Group (``groups``: feature -> group; noise is not a Data Group).
 
     ``enrichment_n``: the term's grouped features; ``enrichment_group``: its best Data Group (smallest
-    stratified hypergeometric score; ties go to the first by name); ``enrichment_k``: its features there;
+    ``concentration_scores`` score, then the most of its features, then the first by name; a term with no Data
+    Group holding ``MIN_K`` of its features scores 1 everywhere and gets p = 1); ``enrichment_k``: its features
+    there;
     ``enrichment_p``: the share of random sets whose best Data Group scores at least as well;
     ``enrichment_padj``: BH across all annotation types over distinct grouped feature sets;
     ``enrichment_set``: the term the test is counted under; ``enrichment_n_same``: terms sharing it."""
@@ -108,11 +122,11 @@ def term_enrichment(usable: pd.DataFrame, groups: pd.Series, min_grouped: int = 
             first_with[members] = eid
             comp = tuple(sorted((s, int(k)) for s, k in t["dtype"].value_counts().items()))
             if comp not in tails:
-                tails[comp] = stratified_tails(N, n_gs, comp)
+                tails[comp] = concentration_scores(N, n_gs, comp)
             T = tails[comp]
             k = np.bincount(code_of[t["feature_id"].to_numpy()].to_numpy(), minlength=len(names))
             score = T[np.arange(len(names)), k]
-            best = int(np.argmin(score))
+            best = int(np.lexsort((-k, score))[0])      # smallest score, then most features, then name
             if comp not in nulls:
                 nulls[comp] = _random_best(T, rng, pools, comp, n_random)
             null = nulls[comp]
