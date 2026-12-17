@@ -355,9 +355,10 @@ def _covariation_paragraph(b) -> str:
             "were tested once, and p-values were adjusted within each annotation type over these distinct feature "
             "sets [5]. Whether each Knowledge Group's grouped features were concentrated in one Data Group was "
             f"tested once per Knowledge Group with at least {en.get('min_grouped', 3)} grouped features (enrichment "
-            "test): each Data Group was scored by the probability of at least as many of its grouped features "
-            "there under random allocation, a hypergeometric tail per data type combined by convolution, and the "
-            "smallest score over the Data Groups was compared with those of random sets of grouped features with "
+            "test): each Data Group holding at least two of its grouped features was scored by the probability of "
+            "at least as many there under random allocation, a hypergeometric tail per data type combined by "
+            "convolution (a Data Group with one of them scored 1), and the smallest score over the Data Groups was "
+            "compared with those of random sets of grouped features with "
             "the same number per data type, drawn from the grouped features carrying the same annotation type "
             "(min-p over Data Groups [23]; p-values as above). Knowledge Groups with identical grouped features "
             "were tested once, and p-values were adjusted once across all annotation types over these distinct "
@@ -635,6 +636,10 @@ Knowledge Groups have their grouped features concentrated in one.*
     if they had been dealt at random among the grouped features: a hypergeometric tail per data type, combined by
     convolution, so a Data Group made mostly of one data type does not attract every Knowledge Group of that type.
     The smallest score is the statistic, and its Data Group is reported as the best.
+  * A Data Group holding only one of the Knowledge Group's grouped features scores 1: one feature is not
+    concentration. Otherwise a lone feature in a small Data Group scores near zero and wins, for the Knowledge Group
+    and for most random sets alike, and real concentration in a large Data Group is drowned out. A Knowledge Group
+    with no two grouped features in one Data Group gets p = 1.
   * p = (1 + *r*) / (1 + *n*) for *r* of *n* random sets of grouped features (same number per data type, drawn from
     the grouped features carrying the same annotation type) whose best score is at least as small (min-p over the
     Data Groups; Westfall & Young 1993; Phipson & Smyth 2010). {en.get('n_random_sets', 1000):,} random sets are
