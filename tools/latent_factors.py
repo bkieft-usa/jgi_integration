@@ -3,8 +3,8 @@
 A label-free pipeline stage: MOFA+ is fitted to the log-scale values of the features selected for
 grouping, one view per data type, with non-detected values left missing. Each factor is described by
 the variance it explains in every data type ("shared" when it explains at least ``shared_min_r2`` in
-two or more) and by its stability over restarts. What the factors mean (design associations, set
-tests on the weights) is computed later by the explorer bundle, which knows the design.
+two or more) and by its stability over restarts. What the factors mean (design associations and the
+share of variance the design explains) is computed later by the explorer bundle, which knows the design.
 """
 from __future__ import annotations
 
