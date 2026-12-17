@@ -383,6 +383,27 @@ def test_stratified_tails_match_brute_force_and_respect_data_types():
     assert mx_rich[0, 3] > 0.3 and mx_rich[1, 3] < 0.01
 
 
+def test_term_enrichment_ignores_lone_features_in_small_groups():
+    """A Data Group with one of a term's features scores 1, so a lone feature in a small Data Group (P(X >= 1)
+    near zero) no longer beats real concentration: 3 of 3 in a Data Group holding half the pool gets p near
+    P(all 3 there) = 0.12, not near 1. A term with no two features in one Data Group gets p = 1, and its best
+    Data Group is one holding a feature."""
+    big = [f"tx_big_{i}" for i in range(50)]
+    lone = [f"tx_lone_{i:02d}" for i in range(50)]
+    groups = pd.Series({**{f: "big" for f in big}, **{f: f"g{i:02d}" for i, f in enumerate(lone)}})
+    rows = [("kegg_module", "conc", big[:3]), ("kegg_module", "spread", [lone[5], lone[10], lone[20]])]
+    rows += [("kegg_module", f"bg_{f}", [f]) for f in big + lone]       # pool members, too small to test
+    out = en.term_enrichment(_terms(rows), groups, min_grouped=3, seed=5).set_index("entity_id")
+    c = out.loc["kegg_module::conc"]
+    assert c["enrichment_group"] == "big" and c["enrichment_k"] == 3
+    assert 0.08 < c["enrichment_p"] < 0.17
+    s = out.loc["kegg_module::spread"]
+    assert s["enrichment_p"] == 1.0 and s["enrichment_k"] == 1 and s["enrichment_group"] == "g05"
+    assert len(out) == 2
+    T = en.concentration_scores({"tx": 100}, {"tx": np.array([50, 1])}, (("tx", 3),))
+    assert (T[:, :2] == 1.0).all() and np.isclose(T[0, 3], 50 * 49 * 48 / (100 * 99 * 98))
+
+
 def test_term_enrichment_pools_bh_across_types_and_merges_identical_sets():
     """Terms with identical grouped features, in any annotation type, are one test (counted under the first by
     annotation type, then ID); BH runs once over the distinct sets of every type."""
